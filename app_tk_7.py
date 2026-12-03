@@ -1,0 +1,3277 @@
+# -*- coding: utf-8 -*-
+"""
+SIMULADOR HIGROTERMICO SIMPLIFICADO DE VIVIENDA
+Interfaz Tkinter; gráficos Matplotlib opcionales.
+"""
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+from engine_7 import *
+
+APP_TITLE = "Simulador higrotérmico simplificado"
+
+THERMAL_MASS_PRESETS = {
+    "Ligera": 30000.0,
+    "Media": 60000.0,
+    "Pesada": 120000.0,
+    "Muy pesada": 200000.0
+}
+
+U_VALUE_PRESETS = {
+    "window_u": {
+        "Vidrio simple + marco convencional": 5.7,
+        "Doble vidrio convencional": 2.7,
+        "Doble vidrio bajo emisivo": 1.6,
+        "Triple vidrio aislante": 0.9
+    },
+
+    "wall_u": {
+        "Mampostería de piedra maciza gruesa": 1.6,
+        "Fábrica de ladrillo sin cámara": 1.8,
+        "Doble hoja con cámara sin aislamiento": 1.3,
+        "Doble hoja con cámara aislada": 0.65,
+        "Muro con aislamiento continuo 8-10 cm": 0.35
+    },
+
+    "roof_u": {
+        "Cubierta sin aislamiento": 1.8,
+        "Cubierta con aislamiento 5 cm": 0.65,
+        "Cubierta con aislamiento 8 cm": 0.45,
+        "Cubierta con aislamiento 12 cm": 0.30
+    },
+
+    "floor_u": {
+        "Suelo sin aislamiento": 1.5,
+        "Suelo con aislamiento 5 cm": 0.55,
+        "Suelo con aislamiento 8 cm": 0.40,
+        "Suelo con aislamiento 10 cm": 0.32
+    }
+}
+
+ROOM_FINISH_PRESETS = {
+    "Superficies impermeables / alicatado (Baño, Cocina)": {
+        "hygroscopic_buffer_factor": 1.15,
+        "internal_coupling_w_m2k": 8.5,
+        "solar_mass_fraction": 0.65
+    },
+    "Yeso pintado estándar sin mobiliario": {
+        "hygroscopic_buffer_factor": 1.60,
+        "internal_coupling_w_m2k": 8.0,
+        "solar_mass_fraction": 0.60
+    },
+    "Yeso pintado + mobiliario estándar (Salón, Pasillo)": {
+        "hygroscopic_buffer_factor": 2.40,
+        "internal_coupling_w_m2k": 7.8,
+        "solar_mass_fraction": 0.60
+    },
+    "Madera, textiles abundantes o revoco de arcilla/cal (Dormitorio)": {
+        "hygroscopic_buffer_factor": 3.20,
+        "internal_coupling_w_m2k": 7.2,
+        "solar_mass_fraction": 0.55
+    }
+}
+
+PARAMETER_TIPS = {
+    "pressure_pa":
+        "Presión absoluta del aire en Pa. Determina las relaciones "
+        "psicrométricas entre temperatura, humedad y presión de vapor.",
+
+    "initial_temperature":
+        "Temperatura seca inicial de la estancia al comenzar la simulación.",
+
+    "initial_rh":
+        "Humedad relativa inicial. Junto con la temperatura inicial "
+        "determina la humedad específica inicial.",
+
+    "target_temperature":
+        "Temperatura de consigna. Activa o limita el funcionamiento "
+        "de la calefacción.",
+
+    "target_rh":
+        "Humedad relativa de consigna a la temperatura objetivo. "
+        "Se transforma en una humedad específica de referencia "
+        "que permanece constante durante la simulación.",
+
+    "thermal_mass_j_m2k":
+        "Inercia térmica de la estancia. Capacidad térmica efectiva "
+        "de la masa constructiva acoplada al aire por m² de suelo. "
+        "Cuanto mayor es, más energía se necesita para cambiar la temperatura.",
+
+    "internal_gain_w":
+        "Aporte térmico medio de equipos y aparatos. Potencia térmica "
+        "sensible que aportan aparatos, iluminación y otras fuentes "
+        "internas no modelizadas individualmente.",
+
+    "moisture_per_person_g_h":
+        "Generación de vapor de agua por persona y hora, expresada en g/h.",
+
+    "sensible_gain_per_person_w":
+        "Potencia térmica sensible aportada por cada persona presente.",
+
+    "air_changes_h":
+        "Renovaciones de aire por hora permanentes de la estancia. "
+        "Representa infiltración o ventilación base, no la apertura "
+        "controlada de ventanas.",
+
+    "ventilation_max_ach":
+        "Límite máximo de renovaciones totales por hora, incluyendo "
+        "la ventilación base. El caudal adicional también está limitado "
+        "por la apertura de las ventanas.",
+
+    "dehumidifier_l_day":
+        "Capacidad nominal de extracción de agua del deshumidificador, "
+        "expresada en litros por día. La capacidad efectiva depende "
+        "de la temperatura y la humedad del aire.",
+
+    "dehumidifier_power_kw":
+        "Potencia eléctrica nominal del deshumidificador en kW.",
+
+    "dehumidifier_heat_factor":
+        "Factor aplicado a la aportación térmica asociada al consumo "
+        "eléctrico del deshumidificador. El calor latente recuperado "
+        "por la condensación se contabiliza separadamente.",
+
+    "heater_kw":
+        "Potencia térmica suministrada cuando la calefacción está "
+        "encendida. No es una potencia modulada por el simulador.",
+
+    "solar_factor":
+        "Factor solar g del acristalamiento. Representa la fracción "
+        "de radiación solar que acaba entrando en el recinto.",
+
+    "solar_glazing_area_factor":
+        "Coeficiente para transformar la superficie total del hueco "
+        "en una superficie acristalada efectiva. Un valor 0,90 "
+        "supone un 10 % de superficie ocupada por marco.",
+
+    "solar_shading_factor":
+        "Factor de reducción solar por persianas, cortinas, aleros, "
+        "vegetación u obstáculos. 1 significa sin reducción; "
+        "0,5 significa que solo se considera el 50 % de la ganancia.",
+
+    "solar_ground_reflectance":
+        "Reflectancia solar del terreno. 0,20 representa un suelo "
+        "de reflectancia moderada.",
+
+    "latitude_deg":
+        "Latitud geográfica decimal. Positiva al norte del ecuador.",
+
+    "longitude_deg":
+        "Longitud geográfica decimal. Positiva al este de Greenwich "
+        "y negativa al oeste.",
+
+    "altitude_m":
+        "Altitud de la vivienda sobre el nivel del mar, en metros. "
+        "Puede dejarse vacía para utilizar la elevación del modelo meteorológico."
+}
+
+# ---------------------------------------------------------------------------
+# INTERFAZ GRAFICA
+# ---------------------------------------------------------------------------
+
+class ToolTip:
+    """Globo descriptivo posicionado exactamente bajo el cursor del ratón."""
+
+    def __init__(self, widget, text, delay_ms=550):
+        import sys
+        self.widget = widget
+        self.text = text
+        self.delay_ms = delay_ms
+        self.after_id = None
+        self.popup = None
+        self._last_x = 0
+        self._last_y = 0
+
+        if sys.platform != "win32" and sys.platform != "darwin":
+            return
+
+        widget.bind("<Enter>", self._on_enter, add="+")
+        widget.bind("<Motion>", self._on_motion, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _on_enter(self, event):
+        self._last_x = event.x_root
+        self._last_y = event.y_root
+        self._schedule()
+
+    def _on_motion(self, event):
+        self._last_x = event.x_root
+        self._last_y = event.y_root
+
+    def _schedule(self):
+        self._cancel_schedule()
+        self.after_id = self.widget.after(self.delay_ms, self._show)
+
+    def _cancel_schedule(self):
+        if self.after_id is not None:
+            try:
+                self.widget.after_cancel(self.after_id)
+            except Exception:
+                pass
+            self.after_id = None
+
+    def _show(self):
+        self.after_id = None
+        if self.popup is not None or not self.text:
+            return
+
+        self.popup = tk.Toplevel(self.widget)
+        self.popup.wm_overrideredirect(True)
+        lbl = ttk.Label(
+            self.popup, text=self.text, justify="left",
+            wraplength=320, padding=8, relief="solid"
+        )
+        lbl.pack()
+        self.popup.update_idletasks()
+
+        x = self._last_x + 12
+        y = self._last_y + 18
+
+         # Evita que el globo se corte si el ratón está muy cerca del borde derecho o inferior
+        screen_w = self.widget.winfo_screenwidth()
+        screen_h = self.widget.winfo_screenheight()
+        tip_w = self.popup.winfo_reqwidth()
+        tip_h = self.popup.winfo_reqheight()
+
+        if x + tip_w > screen_w - 8:
+            x = max(8, screen_w - tip_w - 8)
+        if y + tip_h > screen_h - 8:
+            y = max(8, self._last_y - tip_h - 10)
+
+        self.popup.wm_geometry("+%d+%d" % (x, y))
+
+    def _hide(self, event=None):
+        self._cancel_schedule()
+        if self.popup is not None:
+            self.popup.destroy()
+            self.popup = None
+
+class App:
+    """
+    Interfaz gráfica del simulador higrotérmico.
+
+    La interfaz permite:
+    - Configurar las condiciones generales de simulación.
+    - Gestionar las propiedades térmicas de las estancias.
+    - Configurar ventanas abiertas y su superficie efectiva.
+    - Configurar las conexiones entre estancias.
+    - Editar el perfil meteorológico exterior, incluido el viento.
+    - Simular una estancia o la vivienda completa.
+    - Consultar resultados, gráficas y exportarlos a CSV.
+    """
+
+    def __init__(self, root):
+        self.root = root
+        self.root.title(APP_TITLE)
+        self.root.geometry("1200x850")
+        self.root.minsize(700, 600)
+
+        self.cfg = load_config()
+        self.last_simulation = None
+        self.full_simulation = None
+        self._simulation_valid = False
+        self._simulation_cache_signature = None
+        self._suspend_invalidation = False
+
+        self._build_ui()
+        # Ajustar la ventana al escritorio de Windows.
+        self._ajustar_ventana_windows()
+        self._refresh_all()
+        
+        self.observations = []
+    # -----------------------------------------------------------------------
+    # CONSTRUCCION GENERAL
+    # -----------------------------------------------------------------------
+
+    def _build_ui(self):
+        style = ttk.Style(self.root)
+        # CONFIGURACION DE FUENTES Y ALTURA DE FILAS
+        style.configure(
+            "Treeview",
+            font=("Segoe UI", 8),
+            rowheight=42
+        )
+
+        style.configure(
+            "Treeview.Heading",
+            font=("Segoe UI", 8, "bold"),
+            padding=(4, 6)
+        )
+
+        style.configure(
+            "Vertical.TScrollbar",
+            arrowsize=16
+        )
+
+        style.configure(
+            "Horizontal.TScrollbar",
+            arrowsize=16
+        )
+
+        self.nb = ttk.Notebook(self.root)
+        self.nb.pack(
+            fill="both",
+            expand=True,
+            padx=8,
+            pady=8
+        )
+
+        self.tab_sim = ttk.Frame(self.nb)
+        self.tab_general = ttk.Frame(self.nb)
+        self.tab_rooms = ttk.Frame(self.nb)
+        self.tab_connections = ttk.Frame(self.nb)
+        self.tab_weather = ttk.Frame(self.nb)
+
+        self.nb.add(self.tab_sim, text="Simulación")
+        self.nb.add(self.tab_general, text="Configuración general")
+        self.nb.add(self.tab_rooms, text="Estancias")
+        self.nb.add(self.tab_connections, text="Conexiones")
+        self.nb.add(self.tab_weather, text="Perfil exterior")
+
+        self._build_sim_tab()
+        self._build_general_tab()
+        self._build_rooms_tab()
+        self._build_connections_tab()
+        self._build_weather_tab()
+
+    def _ajustar_ventana_windows(self):
+        import sys
+        import ctypes
+        from ctypes import wintypes
+
+        # No modificar la geometría de Android u otros sistemas.
+        if sys.platform != "win32":
+            return
+
+        self.root.update_idletasks()
+
+        # Obtener el área de trabajo, excluida la barra de tareas.
+        rect = wintypes.RECT()
+
+        SPI_GETWORKAREA = 48
+
+        if not ctypes.windll.user32.SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            ctypes.byref(rect),
+            0
+        ):
+            return
+
+        ancho_disponible = rect.right - rect.left
+        alto_disponible = rect.bottom - rect.top
+
+        # Ventana relativamente estrecha y completamente visible.
+        ancho = min(600, ancho_disponible - 40)
+        alto = min(650, alto_disponible - 60)
+
+        x = rect.left + max(0, (ancho_disponible - ancho) // 2)
+        y = rect.top + max(0, (alto_disponible - alto) // 2)
+
+        self.root.geometry(
+            "{}x{}+{}+{}".format(ancho, alto, x, y)
+        )
+    # -----------------------------------------------------------------------
+    # UTILIDADES DE INTERFAZ
+    # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _to_float(value):
+        return float(str(value).replace(",", ".").strip())
+
+    @staticmethod
+    def _to_int(value):
+        return int(float(str(value).replace(",", ".").strip()))
+
+    @staticmethod
+    def _format(value, decimals=2):
+        try:
+            return ("%%.%df" % decimals) % float(value)
+        except (TypeError, ValueError):
+            return str(value)
+
+    def _normalise_config(self):
+        """
+        Normaliza la configuración y establece los indicadores
+        de disponibilidad de equipos en cada estancia.
+
+        Las configuraciones anteriores que no contienen estos
+        indicadores se interpretan como estancias sin equipos.
+        """
+
+        if "normalize_config" in globals():
+            self.cfg = normalize_config(self.cfg)
+
+        for room in self.cfg.get("rooms", []):
+
+            room.setdefault(
+                "heater_enabled",
+                False
+            )
+
+            room.setdefault(
+                "dehumidifier_enabled",
+                False
+            )
+
+    def _refresh_all(self):
+        self._normalise_config()
+        self._refresh_rooms()
+        self._refresh_connections()
+        self._refresh_weather()
+
+    # -----------------------------------------------------------------------
+    # PESTAÑA GENERAL
+    # -----------------------------------------------------------------------
+
+    def _build_general_tab(self):
+        frame = self.tab_general
+
+        # Contenedor desplazable para evitar que los grupos queden
+        # fuera de la zona visible en pantallas pequeñas.
+        container = ttk.Frame(frame)
+        container.pack(fill="both", expand=True, padx=8, pady=8)
+
+        canvas = tk.Canvas(
+            container,
+            highlightthickness=0
+        )
+
+        scroll = tk.Scrollbar(
+            container,
+            orient="vertical",
+            command=canvas.yview,
+            width=16
+        )
+
+        inner = ttk.Frame(canvas)
+
+        window_id = canvas.create_window(
+            (0, 0),
+            window=inner,
+            anchor="nw"
+        )
+
+        canvas.configure(yscrollcommand=scroll.set)
+
+        inner.bind(
+            "<Configure>",
+            lambda event: canvas.configure(
+                scrollregion=canvas.bbox("all")
+            )
+        )
+
+        canvas.bind(
+            "<Configure>",
+            lambda event: canvas.itemconfigure(
+                window_id,
+                width=event.width
+            )
+        )
+
+        canvas.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+
+        self.general_vars = {}
+        self.general_bool_vars = {}
+
+        self.general_thermal_profile_var = tk.StringVar()
+
+        # --------------------------------------------------------------
+        # CONSTRUCTOR DE GRUPOS
+        # --------------------------------------------------------------
+
+        def add_group(title, fields):
+
+            group = ttk.LabelFrame(
+                inner,
+                text=title
+            )
+
+            group.pack(
+                fill="x",
+                expand=True,
+                padx=5,
+                pady=5
+            )
+
+            group.grid_columnconfigure(
+                0,
+                weight=1
+            )
+
+            group.grid_columnconfigure(
+                1,
+                minsize=150
+            )
+
+            for row, (key, label_text, kind) in enumerate(fields):
+
+                label = ttk.Label(
+                    group,
+                    text=label_text,
+                    justify="left",
+                    anchor="w"
+                )
+
+                label.grid(
+                    row=row,
+                    column=0,
+                    sticky="ew",
+                    padx=8,
+                    pady=5
+                )
+
+                ToolTip(
+                    label,
+                    PARAMETER_TIPS.get(
+                        key,
+                        label_text
+                    )
+                )
+
+                if kind == "bool":
+
+                    var = tk.BooleanVar(
+                        value=bool(
+                            self.cfg.get(key, False)
+                        )
+                    )
+
+                    self.general_bool_vars[key] = var
+
+                    control = ttk.Checkbutton(
+                        group,
+                        variable=var
+                    )
+
+                    control.grid(
+                        row=row,
+                        column=1,
+                        sticky="e",
+                        padx=10,
+                        pady=5
+                    )
+
+                    var.trace_add(
+                        "write",
+                        self._invalidate_simulation
+                    )
+
+                else:
+
+                    if kind == "choice":
+
+                        var = tk.StringVar(
+                            value=str(
+                                self.cfg.get(key, "")
+                            )
+                        )
+
+                        values = (
+                            "butane",
+                            "electric",
+                            "heat_pump"
+                        )
+
+                        control = ttk.Combobox(
+                            group,
+                            textvariable=var,
+                            values=values,
+                            state="readonly",
+                            width=18
+                        )
+
+                    else:
+
+                        value = self.cfg.get(key, "")
+
+                        var = tk.StringVar(
+                            value="" if value is None
+                            else str(value)
+                        )
+
+                        control = ttk.Entry(
+                            group,
+                            textvariable=var,
+                            width=18
+                        )
+
+                    self.general_vars[key] = var
+
+                    control.grid(
+                        row=row,
+                        column=1,
+                        sticky="e",
+                        padx=8,
+                        pady=5
+                    )
+
+                    var.trace_add(
+                        "write",
+                        self._invalidate_simulation
+                    )
+
+            # Ajusta automáticamente el ancho de las etiquetas.
+            def resize_labels(event):
+                available = max(
+                    90,
+                    event.width - 175
+                )
+
+                for child in group.winfo_children():
+
+                    if isinstance(child, ttk.Label):
+                        child.configure(
+                            wraplength=available
+                        )
+
+            group.bind(
+                "<Configure>",
+                resize_labels
+            )
+
+            return group
+
+        # --------------------------------------------------------------
+        # CONDICIONES PSICROMÉTRICAS
+        # --------------------------------------------------------------
+
+        add_group(
+            "Condiciones iniciales y consignas",
+            [
+                ("pressure_pa", "Presión atmosférica (Pa)", "float"),
+                ("initial_temperature", "Temperatura inicial (°C)", "float"),
+                ("initial_rh", "Humedad relativa inicial (%)", "float"),
+                ("target_temperature", "Consigna de temperatura (°C)", "float"),
+                ("target_rh", "Consigna de humedad relativa (%)", "float")
+            ]
+        )
+
+        # --------------------------------------------------------------
+        # OCUPACIÓN Y GANANCIAS
+        # --------------------------------------------------------------
+
+        add_group(
+            "Ocupación y ganancias internas",
+            [
+                ("occupancy_start", "Hora de inicio de ocupación", "float"),
+                ("occupancy_end", "Hora de fin de ocupación", "float"),
+                ("moisture_per_person_g_h", "Humedad generada por persona (g/h)", "float"),
+                ("sensible_gain_per_person_w", "Ganancia sensible por persona (W)", "float"),
+                ("internal_gain_w", "Aporte térmico medio de equipos y aparatos (W)", "float")
+            ]
+        )
+
+        # --------------------------------------------------------------
+        # VENTILACIÓN
+        # --------------------------------------------------------------
+
+        add_group(
+            "Ventilación",
+            [
+                ("ventilation_max_ach", "ACH máximo total", "float"),
+                ("ventilation_control", "Habilitar ventilación automática por humedad", "bool")
+            ]
+        )
+
+        # --------------------------------------------------------------
+        # VALORES PREDETERMINADOS DE ESTANCIAS
+        # --------------------------------------------------------------
+
+        add_group(
+            "Valores predeterminados para nuevas estancias",
+            [
+                ("air_changes_h", "Renovaciones base (1/h)", "float"),
+                ("thermal_mass_j_m2k", "Inercia térmica efectiva (J/m²K)", "float")
+            ]
+        )
+
+        # --------------------------------------------------------------
+        # NIVEL DE INERCIA TÉRMICA
+        # --------------------------------------------------------------
+        # Perfil de inercia térmica predeterminado (General)
+        prof_frame = ttk.Frame(inner)
+        prof_frame.pack(fill="x", padx=10, pady=(0, 6))
+        ttk.Label(prof_frame, text="Perfil de inercia predeterminado:").pack(side="left")
+        self.general_thermal_profile_var = tk.StringVar(value="Personalizada")
+        gen_combo = ttk.Combobox(
+            prof_frame,
+            textvariable=self.general_thermal_profile_var,
+            values=list(THERMAL_MASS_PRESETS.keys()) + ["Personalizada"],
+            state="readonly",
+            width=20
+        )
+        gen_combo.pack(side="right")
+        gen_combo.bind("<<ComboboxSelected>>", self._on_general_thermal_profile)
+
+        # --------------------------------------------------------------
+        # LOCALIZACIÓN
+        # --------------------------------------------------------------
+
+        add_group(
+            "Localización de la vivienda",
+            [
+                ("latitude_deg", "Latitud (grados decimales)", "float"),
+                ("longitude_deg", "Longitud (grados decimales)", "float"),
+                ("altitude_m", "Altitud sobre el nivel del mar (m)", "float")
+            ]
+        )
+
+        # --------------------------------------------------------------
+        # RADIACIÓN SOLAR, INERCIA HIGROSCÓPICA
+        # --------------------------------------------------------------
+
+        add_group(
+            "Modelo de aportación solar",
+            [
+                ("solar_enabled", "Habilitar ganancias solares", "bool"),
+                ("solar_factor", "Factor solar del acristalamiento g", "float"),
+                ("solar_glazing_area_factor", "Fracción acristalada del hueco", "float"),
+                ("solar_shading_factor", "Factor global de sombra", "float"),
+                ("solar_ground_reflectance", "Reflectancia del terreno", "float")
+            ]
+        )
+
+        add_group(
+            "Fecha de referencia",
+            [
+                ("solar_date", "Fecha manual para perfiles meteorológicos antiguos (AAAA-MM-DD)", "text")
+            ]
+        )
+
+        add_group(
+            "Inercia higroscópica y acoplamiento interno (Respaldo global)",
+            [
+                ("hygroscopic_buffer_factor", "Factor de amortiguamiento higroscópico (>= 1.0)", "float"),
+                ("internal_coupling_w_m2k", "Coeficiente convectivo-radiativo interior (W/m²K)", "float"),
+                ("solar_mass_fraction", "Fracción solar absorbida por la masa (0-1)", "float")
+            ]
+        )
+
+        ttk.Label(
+            inner,
+            text=(
+                "Los parámetros globales de equipos son valores de referencia. "
+                "La disponibilidad efectiva de calefacción y deshumidificación "
+                "se establece por separado en cada estancia."
+            ),
+            wraplength=700,
+            justify="left"
+        ).pack(
+            anchor="w",
+            padx=10,
+            pady=12
+        )
+
+    def _on_general_thermal_profile(self, event=None):
+        profile = self.general_thermal_profile_var.get()
+
+        if profile in THERMAL_MASS_PRESETS:
+            self.general_vars["thermal_mass_j_m2k"].set(
+                str(THERMAL_MASS_PRESETS[profile])
+            )
+
+    # -----------------------------------------------------------------------
+    # PESTAÑA DE SIMULACION
+    # -----------------------------------------------------------------------
+
+    def _build_sim_tab(self):
+        frame = self.tab_sim
+
+        # ------------------------------------------------------------------
+        # SELECCIÓN DEL ÁMBITO DE SIMULACIÓN
+        # ------------------------------------------------------------------
+
+        top = ttk.LabelFrame(frame, text="Ámbito de simulación")
+        top.pack(fill="x", padx=8, pady=6)
+
+        ttk.Label(top, text="Estancia a simular").pack(side="left", padx=8, pady=8)
+
+        self.room_choice = tk.StringVar(value="TODA LA VIVIENDA")
+        self.room_combo = ttk.Combobox(
+            top, textvariable=self.room_choice, width=28, state="readonly"
+        )
+        self.room_combo.pack(side="left", padx=8, pady=8)
+        self.room_combo.bind("<<ComboboxSelected>>", self._on_room_choice_changed)
+
+        ttk.Label(
+            top,
+            text="Los parámetros generales se configuran en la pestaña correspondiente."
+        ).pack(side="left", padx=12, pady=8)
+
+        # ------------------------------------------------------------------
+        # BOTONERA
+        # ------------------------------------------------------------------
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", padx=8, pady=5)
+
+        # Botón clásico tk.Button para poder cambiar su color de fondo al modificar parámetros
+        self.btn_simulate = tk.Button(
+            buttons,
+            text="Simular 24 h",
+            command=self._run,
+            bg="#2e7d32",
+            fg="white",
+            activebackground="#1b5e20",
+            activeforeground="white",
+            font=("Segoe UI", 9, "bold"),
+            padx=10,
+            pady=3
+        )
+        self.btn_simulate.pack(side="left", padx=4)
+
+        ttk.Button(
+            buttons, text="Calibrar con CSV real", command=self._calibrate_from_csv
+        ).pack(side="left", padx=4)
+
+        ttk.Button(
+            buttons, text="Guardar configuración", command=self._save
+        ).pack(side="left", padx=4)
+
+        ttk.Button(
+            buttons, text="Cargar configuración", command=self._load
+        ).pack(side="left", padx=4)
+
+        ttk.Button(
+            buttons, text="Exportar resultados CSV", command=self._export_csv
+        ).pack(side="left", padx=4)
+
+        # ------------------------------------------------------------------
+        # RESULTADOS TEXTUALES
+        # ------------------------------------------------------------------
+
+        result_frame = ttk.LabelFrame(frame, text="Resultados")
+        result_frame.pack(fill="both", expand=True, padx=8, pady=5)
+
+        self.summary = tk.Text(
+            result_frame, height=12, width=140, wrap="none", font=("Consolas", 9)
+        )
+
+        # Barra vertical.
+        scroll_y = tk.Scrollbar(
+            result_frame, orient="vertical", command=self.summary.yview, width=16
+        )
+
+        # Barra horizontal.
+        scroll_x = tk.Scrollbar(
+            result_frame, orient="horizontal", command=self.summary.xview, width=16
+        )
+        self.summary.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
+
+        self.summary.grid(row=0, column=0, sticky="nsew", padx=(4, 0), pady=(4, 0))
+        scroll_y.grid(row=0, column=1, sticky="ns", padx=(0, 4), pady=(4, 0))
+        scroll_x.grid(row=1, column=0, sticky="ew", padx=4, pady=(0, 4))
+
+        result_frame.grid_rowconfigure(0, weight=1)
+        result_frame.grid_columnconfigure(0, weight=1)
+
+        self.summary.insert("end", "Configura los parámetros y pulsa «Simular 24 h».\n")
+
+        # ------------------------------------------------------------------
+        # GRÁFICAS
+        # ------------------------------------------------------------------
+
+        self.plot_frame = ttk.Frame(frame)
+        self.plot_frame.pack(fill="both", expand=True, padx=8, pady=5)
+
+    # -----------------------------------------------------------------------
+    # PESTAÑA DE ESTANCIAS
+    # -----------------------------------------------------------------------
+    def _build_rooms_tab(self):
+        frame = self.tab_rooms
+
+        # ------------------------------------------------------------------
+        # NAVEGACIÓN ENTRE ESTANCIAS
+        # ------------------------------------------------------------------
+
+        nav = ttk.Frame(frame)
+        nav.pack(fill="x", padx=8, pady=6)
+
+        ttk.Button(
+            nav,
+            text="◀ Anterior",
+            command=self._prev_room
+        ).pack(side="left", padx=4)
+
+        self.room_label_var = tk.StringVar(value="")
+        self.room_label_var.trace_add(
+            "write",
+            self._invalidate_simulation
+        )
+
+        ttk.Label(
+            nav,
+            textvariable=self.room_label_var
+        ).pack(side="left", padx=20)
+
+        ttk.Button(
+            nav,
+            text="Siguiente ▶",
+            command=self._next_room
+        ).pack(side="left", padx=4)
+
+        # ------------------------------------------------------------------
+        # FORMULARIO DESPLAZABLE
+        # ------------------------------------------------------------------
+
+        form_container = ttk.Frame(frame)
+        form_container.pack(
+            fill="both",
+            expand=True,
+            padx=8,
+            pady=6
+        )
+
+        canvas = tk.Canvas(
+            form_container,
+            highlightthickness=0
+        )
+
+        scroll = ttk.Scrollbar(
+            form_container,
+            orient="vertical",
+            command=canvas.yview
+        )
+
+        inner = ttk.Frame(canvas)
+
+        window_id = canvas.create_window(
+            (0, 0),
+            window=inner,
+            anchor="nw"
+        )
+
+        canvas.configure(yscrollcommand=scroll.set)
+
+        inner.bind(
+            "<Configure>",
+            lambda event: canvas.configure(
+                scrollregion=canvas.bbox("all")
+            )
+        )
+
+        canvas.bind(
+            "<Configure>",
+            lambda event: canvas.itemconfigure(
+                window_id,
+                width=event.width
+            )
+        )
+
+        canvas.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+        self._room_form_inner = inner
+
+        # ------------------------------------------------------------------
+        # PARÁMETROS DE LA ESTANCIA
+        # ------------------------------------------------------------------
+
+        self._room_form_fields = [
+            ("Nombre", "name", str),
+            ("Altura (m)", "height", float),
+            ("Superficie suelo (m²)", "floor_area", float),
+
+            ("Muros exteriores (m²)", "wall_area", float),
+
+            ("Cubierta exterior (m²)", "roof_area", float),
+
+            ("Suelo expuesto (m²)", "floor_exposed_area", float),
+
+            ("Renovaciones base (1/h)", "air_changes_h", float),
+            ("Masa térmica (J/m²K)", "thermal_mass_j_m2k", float),
+
+            ("Personas habituales", "people", int),
+            ("Ganancia interna (W)", "internal_gain_w", float),
+
+            ("Deshumidificador (L/día)", "dehumidifier_l_day", float),
+            ("Potencia deshumidificador (kW)", "dehumidifier_power_kw", float),
+
+            ("Calefacción (kW térmicos)", "heater_kw", float),
+
+            ("Fracción apertura ventana (0-1)", "window_open_ratio", float),
+            ("Altura apertura ventana (m)", "window_open_height", float),
+            ("Coeficiente descarga ventana", "window_discharge_coefficient", float)
+        ]
+
+        self.room_form_vars = {}
+
+        for i, (label, key, _typ) in enumerate(
+            self._room_form_fields
+        ):
+
+            ttk.Label(
+                inner,
+                text=label
+            ).grid(
+                row=i,
+                column=0,
+                sticky="w",
+                padx=8,
+                pady=3
+            )
+
+            var = tk.StringVar()
+            self.room_form_vars[key] = var
+            self.room_form_vars[key].trace_add(
+                "write",
+                self._invalidate_simulation
+            )
+
+            ttk.Entry(
+                inner,
+                textvariable=var,
+                width=24
+            ).grid(
+                row=i,
+                column=1,
+                padx=8,
+                pady=3
+            )
+
+        # --------------------------------------------------------------
+        # COMPOSICIONES CONSTRUCTIVAS Y TRANSMITANCIAS
+        # --------------------------------------------------------------
+
+        self.room_u_vars = {}
+        self.room_u_profile_vars = {}
+
+        u_labels = {
+            "window_u": "Composición de ventanas - U (W/m²K)",
+            "wall_u": "Composición de muros - U (W/m²K)",
+            "roof_u": "Composición de cubierta - U (W/m²K)",
+            "floor_u": "Composición de suelo expuesto - U (W/m²K)"
+        }
+
+        row = len(self._room_form_fields)
+
+        for key, label_text in u_labels.items():
+
+            label = ttk.Label(
+                inner,
+                text=label_text
+            )
+
+            label.grid(
+                row=row,
+                column=0,
+                sticky="w",
+                padx=8,
+                pady=4
+            )
+
+            ToolTip(
+                label,
+                "Selecciona una composición constructiva de referencia. "
+                "El valor U se rellena automáticamente. La opción "
+                "Personalizado permite introducir una transmitancia propia."
+            )
+
+            self.room_u_profile_vars[key] = tk.StringVar(
+                value="Personalizado"
+            )
+
+            self.room_u_vars[key] = tk.StringVar(
+                value=str(self.cfg.get(key, 1.0))
+            )
+            self.room_u_vars[key].trace_add(
+                "write",
+                self._invalidate_simulation
+            )
+
+            control_frame = ttk.Frame(inner)
+
+            control_frame.grid(
+                row=row,
+                column=1,
+                sticky="ew",
+                padx=8,
+                pady=4
+            )
+
+            combo = ttk.Combobox(
+                control_frame,
+                textvariable=self.room_u_profile_vars[key],
+                values=(
+                    list(U_VALUE_PRESETS[key].keys())
+                    + ["Personalizado"]
+                ),
+                state="readonly",
+                width=29
+            )
+
+            combo.pack(
+                side="left",
+                fill="x",
+                expand=True
+            )
+
+            combo.bind(
+                "<<ComboboxSelected>>",
+                lambda event, k=key: self._on_room_u_profile_changed(k)
+            )
+
+            ttk.Entry(
+                control_frame,
+                textvariable=self.room_u_vars[key],
+                width=10
+            ).pack(
+                side="right",
+                padx=(6, 0)
+            )
+
+            ToolTip(
+                combo,
+                "Composición constructiva de referencia. "
+                "El valor numérico asociado es orientativo."
+            )
+
+            row += 1
+
+        # --------------------------------------------------------------
+        # NIVEL DE INERCIA TÉRMICA
+        # --------------------------------------------------------------
+        ttk.Label(
+            inner,
+            text="Nivel de inercia térmica"
+        ).grid(row=row, column=0, sticky="w", padx=8, pady=4)
+
+        self.room_thermal_profile_var = tk.StringVar(value="Personalizada")
+        self.room_thermal_profile_var.trace_add("write", self._invalidate_simulation)
+
+        self.room_thermal_profile_combo = ttk.Combobox(
+            inner,
+            textvariable=self.room_thermal_profile_var,
+            values=list(THERMAL_MASS_PRESETS.keys()) + ["Personalizada"],
+            state="readonly",
+            width=22
+        )
+        self.room_thermal_profile_combo.grid(row=row, column=1, sticky="w", padx=8, pady=4)
+        self.room_thermal_profile_combo.bind(
+            "<<ComboboxSelected>>",
+            self._on_room_thermal_profile_changed
+        )
+        row += 1
+
+        # --------------------------------------------------------------
+        # ACABADO INTERIOR Y PARÁMETROS 2N-HYGRO DE LA ESTANCIA
+        # --------------------------------------------------------------
+        finish_frame = ttk.LabelFrame(
+            inner,
+            text="Acabado interior, amortiguamiento higroscópico y reparto solar"
+        )
+        finish_frame.grid(row=row, column=0, columnspan=2, sticky="ew", padx=8, pady=8)
+
+        ttk.Label(finish_frame, text="Perfil de acabado / mobiliario").grid(
+            row=0, column=0, sticky="w", padx=8, pady=4
+        )
+        self.room_finish_profile_var = tk.StringVar(value="Personalizado")
+        self.room_finish_combo = ttk.Combobox(
+            finish_frame,
+            textvariable=self.room_finish_profile_var,
+            values=list(ROOM_FINISH_PRESETS.keys()) + ["Personalizado"],
+            state="readonly",
+            width=42
+        )
+        self.room_finish_combo.grid(row=0, column=1, sticky="w", padx=8, pady=4)
+        self.room_finish_combo.bind(
+            "<<ComboboxSelected>>",
+            self._on_room_finish_profile_changed
+        )
+
+        self.room_hygro_buffer_var = tk.StringVar(value="")
+        self.room_coupling_h_var = tk.StringVar(value="")
+        self.room_solar_mass_frac_var = tk.StringVar(value="")
+
+        for idx_f, (lbl_f, var_f) in enumerate([
+            ("Factor amortiguamiento higroscópico (>= 1.0, vacío = global)", self.room_hygro_buffer_var),
+            ("Acoplamiento aire-masa h_int (W/m²K, vacío = global)", self.room_coupling_h_var),
+            ("Fracción solar directa a masa (0-1, vacío = global)", self.room_solar_mass_frac_var)
+        ], start=1):
+            ttk.Label(finish_frame, text=lbl_f).grid(
+                row=idx_f, column=0, sticky="w", padx=8, pady=3
+            )
+            var_f.trace_add("write", self._invalidate_simulation)
+            ttk.Entry(finish_frame, textvariable=var_f, width=18).grid(
+                row=idx_f, column=1, sticky="w", padx=8, pady=3
+            )
+        row += 1
+
+        # --------------------------------------------------------------
+        # VENTANAS Y ORIENTACIÓN
+        # --------------------------------------------------------------
+        self.room_window_groups = []
+        self.room_window_area_var = tk.StringVar(
+            value="Superficie total de huecos: 0.00 m²"
+        )
+
+        window_frame = ttk.LabelFrame(inner, text="Ventanas y orientación")
+        window_frame.grid(
+            row=row, column=0, columnspan=2, sticky="ew", padx=8, pady=8
+        )
+
+        ttk.Label(
+            window_frame, textvariable=self.room_window_area_var
+        ).pack(anchor="w", padx=8, pady=(6, 2))
+
+        win_cols = ("orientation", "area", "g", "shade")
+        self.win_groups_tree = ttk.Treeview(
+            window_frame, columns=win_cols, show="headings", height=4
+        )
+        for col_w, title_w, width_w in [
+            ("orientation", "Orientación", 100),
+            ("area", "Superficie (m²)", 120),
+            ("g", "Factor g", 95),
+            ("shade", "Sombra", 95)
+        ]:
+            self.win_groups_tree.heading(col_w, text=title_w)
+            self.win_groups_tree.column(col_w, width=width_w, anchor="center")
+
+        self.win_groups_tree.pack(fill="x", padx=8, pady=4)
+        self.win_groups_tree.bind(
+            "<<TreeviewSelect>>", self._on_win_group_selected
+        )
+
+        # Formulario en línea para editar/añadir grupo sin abrir Toplevel
+        win_edit_row = ttk.Frame(window_frame)
+        win_edit_row.pack(fill="x", padx=8, pady=4)
+
+        self.wg_orient_var = tk.StringVar(value="S")
+        self.wg_area_var = tk.StringVar(value="1.5")
+        self.wg_g_var = tk.StringVar(value="0.55")
+        self.wg_shade_var = tk.StringVar(value="1.0")
+
+        ttk.Label(win_edit_row, text="Orientación:").pack(side="left", padx=2)
+        ttk.Combobox(
+            win_edit_row,
+            textvariable=self.wg_orient_var,
+            values=("N", "NE", "E", "SE", "S", "SO", "O", "NO", "AVERAGE"),
+            state="readonly",
+            width=9
+        ).pack(side="left", padx=3)
+
+        ttk.Label(win_edit_row, text="m²:").pack(side="left", padx=2)
+        ttk.Entry(win_edit_row, textvariable=self.wg_area_var, width=7).pack(
+            side="left", padx=3
+        )
+
+        ttk.Label(win_edit_row, text="g:").pack(side="left", padx=2)
+        ttk.Entry(win_edit_row, textvariable=self.wg_g_var, width=6).pack(
+            side="left", padx=3
+        )
+
+        ttk.Label(win_edit_row, text="Sombra:").pack(side="left", padx=2)
+        ttk.Entry(win_edit_row, textvariable=self.wg_shade_var, width=6).pack(
+            side="left", padx=3
+        )
+
+        win_btn_row = ttk.Frame(window_frame)
+        win_btn_row.pack(fill="x", padx=8, pady=(2, 6))
+
+        ttk.Button(
+            win_btn_row, text="Añadir grupo", command=self._add_win_group
+        ).pack(side="left", padx=3)
+
+        ttk.Button(
+            win_btn_row, text="Actualizar seleccionado", command=self._update_win_group
+        ).pack(side="left", padx=3)
+
+        ttk.Button(
+            win_btn_row, text="Eliminar seleccionado", command=self._delete_win_group
+        ).pack(side="left", padx=3)
+
+        row += 1
+        
+        # ------------------------------------------------------------------
+        # EQUIPOS INSTALADOS Y CONTACTO CON TERRENO
+        # ------------------------------------------------------------------
+        equipment_frame = ttk.LabelFrame(inner, text="Equipos instalados y contacto con el terreno")
+        equipment_frame.grid(row=row, column=0, columnspan=2, sticky="ew", padx=8, pady=8)
+
+        self.room_heater_enabled_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            equipment_frame,
+            text="Calefacción disponible en esta estancia",
+            variable=self.room_heater_enabled_var
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=4)
+
+        ttk.Label(equipment_frame, text="Tipo de calefacción:").grid(
+            row=1, column=0, sticky="w", padx=8, pady=4
+        )
+        self.room_heating_type_var = tk.StringVar(value="butane")
+        ttk.Combobox(
+            equipment_frame,
+            textvariable=self.room_heating_type_var,
+            values=("butane", "electric", "heat_pump"),
+            state="readonly",
+            width=18
+        ).grid(row=1, column=1, sticky="w", padx=8, pady=4)
+
+        self.room_butane_flued_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            equipment_frame,
+            text="Estufa de butano con evacuación exterior (chimenea)",
+            variable=self.room_butane_flued_var
+        ).grid(row=2, column=0, columnspan=2, sticky="w", padx=8, pady=4)
+
+        self.room_dehumidifier_enabled_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            equipment_frame,
+            text="Deshumidificador disponible en esta estancia",
+            variable=self.room_dehumidifier_enabled_var
+        ).grid(row=3, column=0, columnspan=2, sticky="w", padx=8, pady=4)
+
+        self.room_floor_ground_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            equipment_frame,
+            text="Suelo en contacto con el terreno (amortiguado)",
+            variable=self.room_floor_ground_var
+        ).grid(row=4, column=0, columnspan=2, sticky="w", padx=8, pady=4)
+
+        for v in (
+            self.room_heater_enabled_var, self.room_heating_type_var,
+            self.room_butane_flued_var, self.room_dehumidifier_enabled_var,
+            self.room_floor_ground_var
+        ):
+            v.trace_add("write", self._invalidate_simulation)
+        row += 1
+
+        # ------------------------------------------------------------------
+        # VENTANAS
+        # ------------------------------------------------------------------
+
+        self.room_windows_open_var = tk.BooleanVar(
+            value=False
+        )
+
+        ttk.Checkbutton(
+            inner,
+            text="Ventanas abiertas",
+            variable=self.room_windows_open_var
+        ).grid(
+            row=row,
+            column=0,
+            columnspan=2,
+            sticky="w",
+            padx=8,
+            pady=5
+        )
+        self.room_windows_open_var.trace_add(
+            "write",
+            self._invalidate_simulation
+        )
+
+
+        row += 1
+
+        ttk.Label(
+            inner,
+            text="Caudal manual ventana (m³/h, opcional)"
+        ).grid(
+            row=row,
+            column=0,
+            sticky="w",
+            padx=8,
+            pady=3
+        )
+
+        self.room_manual_flow_var = tk.StringVar()
+        self.room_manual_flow_var.trace_add(
+            "write",
+            self._invalidate_simulation
+        )
+
+        ttk.Entry(
+            inner,
+            textvariable=self.room_manual_flow_var,
+            width=24
+        ).grid(
+            row=row,
+            column=1,
+            padx=8,
+            pady=3
+        )
+
+        row += 1
+
+        # ------------------------------------------------------------------
+        # BOTONERA
+        # ------------------------------------------------------------------
+
+        buttons = ttk.Frame(inner)
+
+        buttons.grid(
+            row=row,
+            column=0,
+            columnspan=2,
+            pady=10,
+            sticky="w"
+        )
+
+        ttk.Button(
+            buttons,
+            text="Guardar cambios",
+            command=self._save_room_form
+        ).pack(side="left", padx=4)
+
+        ttk.Button(
+            buttons,
+            text="Añadir estancia",
+            command=self._add_room
+        ).pack(side="left", padx=4)
+
+        ttk.Button(
+            buttons,
+            text="Eliminar estancia",
+            command=self._delete_room
+        ).pack(side="left", padx=4)
+
+        self._current_room_index = 0
+
+    def _on_room_u_profile_changed(self, key):
+        profile = self.room_u_profile_vars[key].get()
+
+        if profile in U_VALUE_PRESETS[key]:
+            self.room_u_vars[key].set(
+                str(U_VALUE_PRESETS[key][profile])
+            )
+
+    def _on_room_thermal_profile_changed(self, event=None):
+        profile = self.room_thermal_profile_var.get()
+        if profile in THERMAL_MASS_PRESETS:
+            # Sincroniza directamente con el campo visible del formulario
+            self.room_form_vars["thermal_mass_j_m2k"].set(
+                str(THERMAL_MASS_PRESETS[profile])
+            )
+
+    def _on_room_finish_profile_changed(self, event=None):
+        profile = self.room_finish_profile_var.get()
+        if profile in ROOM_FINISH_PRESETS:
+            preset = ROOM_FINISH_PRESETS[profile]
+            self.room_hygro_buffer_var.set(str(preset["hygroscopic_buffer_factor"]))
+            self.room_coupling_h_var.set(str(preset["internal_coupling_w_m2k"]))
+            self.room_solar_mass_frac_var.set(str(preset["solar_mass_fraction"]))
+
+    def _refresh_rooms(self):
+        """Actualiza el combo de ámbitos y recarga el formulario."""
+        self.room_combo["values"] = (
+            ["TODA LA VIVIENDA"] +
+            [r.get("name", "") for r in self.cfg.get("rooms", [])]
+        )
+        if self.room_choice.get() not in self.room_combo["values"]:
+            self.room_choice.set("TODA LA VIVIENDA")
+        if hasattr(self, "room_form_vars"):
+            self._load_room_form()
+
+
+    def _load_room_form(self):
+        rooms = self.cfg.get("rooms", [])
+
+        if not rooms:
+            return
+
+        self._suspend_invalidation = True
+
+        try:
+            self._current_room_index = max(
+                0,
+                min(
+                    self._current_room_index,
+                    len(rooms) - 1
+                )
+            )
+
+            room = rooms[self._current_room_index]
+
+            self.room_label_var.set(
+                "%d / %d" % (
+                    self._current_room_index + 1,
+                    len(rooms)
+                )
+            )
+
+            for key, var in self.room_form_vars.items():
+
+                value = room.get(key, "")
+
+                if value is None:
+                    value = ""
+
+                var.set(str(value))
+
+            # Valores U y perfil constructivo.
+            for key, var in self.room_u_vars.items():
+
+                value = float(room.get(key, 1.0))
+
+                var.set(str(value))
+
+                profile = room.get(
+                    key + "_profile",
+                    "Personalizado"
+                )
+
+                if profile not in U_VALUE_PRESETS[key]:
+                    profile = "Personalizado"
+
+                self.room_u_profile_vars[key].set(
+                    profile
+                )
+
+            # Inercia térmica.
+            mass_value = float(
+                room.get(
+                    "thermal_mass_j_m2k",
+                    100000.0
+                )
+            )
+
+            mass_profile = room.get(
+                "thermal_mass_profile",
+                "Personalizada"
+            )
+
+            if mass_profile not in THERMAL_MASS_PRESETS:
+                mass_profile = "Personalizada"
+
+            self.room_thermal_profile_var.set(
+                mass_profile
+            )
+
+            # Acabado interior y parámetros 2N-Hygro
+            h_buf = room.get("hygroscopic_buffer_factor")
+            h_int = room.get("internal_coupling_w_m2k")
+            s_frac = room.get("solar_mass_fraction")
+
+            self.room_hygro_buffer_var.set("" if h_buf is None else str(h_buf))
+            self.room_coupling_h_var.set("" if h_int is None else str(h_int))
+            self.room_solar_mass_frac_var.set("" if s_frac is None else str(s_frac))
+
+            finish_profile = room.get("finish_profile", "Personalizado")
+            if finish_profile not in ROOM_FINISH_PRESETS:
+                finish_profile = "Personalizado"
+            self.room_finish_profile_var.set(finish_profile)
+
+            # Grupos de ventanas.
+            self.room_window_groups = copy.deepcopy(
+                room.get("window_groups") or []
+            )
+
+            # Compatibilidad con JSON antiguos.
+            if (
+                not self.room_window_groups
+                and float(room.get("window_area", 0.0)) > 0.0
+            ):
+
+                self.room_window_groups = [
+                    {
+                        "orientation": "AVERAGE",
+                        "area_m2": float(room["window_area"]),
+                        "g_factor": float(
+                            self.cfg.get("solar_factor", 0.55)
+                        ),
+                        "shade_factor": float(
+                            self.cfg.get(
+                                "solar_shading_factor",
+                                1.0
+                            )
+                        )
+                    }
+                ]
+
+            self._refresh_win_groups_tree() 
+
+            total_area = sum(
+                float(group.get("area_m2", 0.0))
+                for group in self.room_window_groups
+            )
+
+            self.room_window_area_var.set(
+                "Superficie total de huecos: %.2f m²"
+                % total_area
+            )
+
+            self.room_heater_enabled_var.set(
+                bool(room.get("heater_enabled", False))
+            )
+
+            self.room_dehumidifier_enabled_var.set(
+                bool(room.get("dehumidifier_enabled", False))
+            )
+
+            self.room_heating_type_var.set(
+                room.get("heating_type", "")
+            )
+            self.room_butane_flued_var.set(bool(room.get("butane_flued", False)))
+            self.room_floor_ground_var.set(bool(room.get("floor_against_ground", True)))
+            
+            self.room_windows_open_var.set(
+                bool(room.get("windows_open", False))
+            )
+
+            manual = room.get("window_airflow_m3_h")
+
+            self.room_manual_flow_var.set(
+                "" if manual is None else str(manual)
+            )
+
+        finally:
+            self._suspend_invalidation = False
+
+    def _refresh_win_groups_tree(self):
+        if not hasattr(self, "win_groups_tree"):
+            return
+        for item in self.win_groups_tree.get_children():
+            self.win_groups_tree.delete(item)
+        for idx, g in enumerate(self.room_window_groups):
+            orient_lbl = "Media (todas)" if g.get("orientation") == "AVERAGE" else g.get("orientation", "S")
+            self.win_groups_tree.insert(
+                "", "end", iid=str(idx),
+                values=(orient_lbl, g["area_m2"], g["g_factor"], g["shade_factor"])
+            )
+        total_area = sum(float(g.get("area_m2", 0.0)) for g in self.room_window_groups)
+        self.room_window_area_var.set("Superficie total de huecos: %.2f m²" % total_area)
+
+    def _on_win_group_selected(self, event=None):
+        sel = self.win_groups_tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        g = self.room_window_groups[idx]
+        orient_val = "Media (todas)" if g.get("orientation") == "AVERAGE" else str(g.get("orientation", "S"))
+        self.wg_orient_var.set(orient_val)
+        self.wg_area_var.set(str(g.get("area_m2", 0.0)))
+        self.wg_g_var.set(str(g.get("g_factor", 0.55)))
+        self.wg_shade_var.set(str(g.get("shade_factor", 1.0)))
+
+    def _parse_wg_inputs(self):
+        area = self._to_float(self.wg_area_var.get())
+        g_val = self._to_float(self.wg_g_var.get())
+        shade = self._to_float(self.wg_shade_var.get())
+        if area <= 0:
+            raise ValueError("La superficie del hueco debe ser positiva.")
+        if not (0.0 <= g_val <= 1.0 and 0.0 <= shade <= 1.0):
+            raise ValueError("Los factores g y sombra deben estar entre 0 y 1.")
+        orient_raw = self.wg_orient_var.get()
+        orient_code = "AVERAGE" if orient_raw == "Media (todas)" else orient_raw
+        return {
+            "orientation": orient_code,
+            "area_m2": area,
+            "g_factor": g_val,
+            "shade_factor": shade
+        }
+
+    def _add_win_group(self):
+        try:
+            self.room_window_groups.append(self._parse_wg_inputs())
+            self._refresh_win_groups_tree()
+            self._invalidate_simulation()
+        except Exception as exc:
+            messagebox.showerror("Grupos de ventanas", str(exc))
+
+    def _update_win_group(self):
+        sel = self.win_groups_tree.selection()
+        if not sel:
+            messagebox.showwarning("Ventanas", "Selecciona primero un grupo de ventanas en la lista.")
+            return
+        try:
+            self.room_window_groups[int(sel[0])] = self._parse_wg_inputs()
+            self._refresh_win_groups_tree()
+            self._invalidate_simulation()
+        except Exception as exc:
+            messagebox.showerror("Grupos de ventanas", str(exc))
+
+    def _delete_win_group(self):
+        sel = self.win_groups_tree.selection()
+        if not sel:
+            return
+        del self.room_window_groups[int(sel[0])]
+        self._refresh_win_groups_tree()
+        self._invalidate_simulation()
+
+    def _collect_room_form(self):
+        """
+        Lee, valida y devuelve el diccionario de configuración
+        correspondiente a la estancia actualmente seleccionada.
+        """
+
+        try:
+            data = copy.deepcopy(self.cfg["rooms"][self._current_room_index])
+
+            types = {
+                key: typ
+                for (_, key, typ) in self._room_form_fields
+            }
+
+            for key, var in self.room_form_vars.items():
+
+                typ = types[key]
+                value = var.get().strip()
+
+                # El caudal manual es opcional: un campo vacío
+                # significa que no se ha establecido un caudal manual.
+                if key == "window_airflow_m3_h" and not value:
+                    data[key] = None
+
+                elif typ is str:
+                    data[key] = value
+
+                else:
+                    if not value:
+                        raise ValueError(
+                            "El campo '%s' no puede estar vacío." % key
+                        )
+
+                    try:
+                        data[key] = typ(value.replace(",", "."))
+                    except ValueError:
+                        raise ValueError(
+                            "El campo '%s' debe contener un número válido."
+                            % key
+                        )
+
+            # Transmitancias U.
+            for key, var in self.room_u_vars.items():
+
+                data[key] = self._to_float(
+                    var.get()
+                )
+
+                profile = self.room_u_profile_vars[key].get()
+
+                # Si el valor introducido no coincide con la composición elegida,
+                # queda identificado como personalizado.
+                if profile in U_VALUE_PRESETS[key]:
+
+                    expected = U_VALUE_PRESETS[key][profile]
+
+                    if abs(data[key] - expected) > 1e-6:
+                        profile = "Personalizado"
+
+                data[key + "_profile"] = profile
+
+            # Inercia térmica.
+            data["thermal_mass_j_m2k"] = self._to_float(self.room_form_vars["thermal_mass_j_m2k"].get())
+
+            data["thermal_mass_profile"] = (
+                self.room_thermal_profile_var.get()
+            )
+            
+            data["butane_flued"] = bool(self.room_butane_flued_var.get())
+            data["floor_against_ground"] = bool(self.room_floor_ground_var.get())
+
+            # Disponibilidad de equipos.
+            data["heater_enabled"] = bool(
+                self.room_heater_enabled_var.get()
+            )
+
+            data["dehumidifier_enabled"] = bool(
+                self.room_dehumidifier_enabled_var.get()
+            )
+
+            # Grupos de ventanas.
+            data["window_groups"] = copy.deepcopy(
+                self.room_window_groups
+            )
+
+            data["window_area"] = sum(
+                float(group.get("area_m2", 0.0))
+                for group in data["window_groups"]
+            )
+
+            # Tipo de calefacción.
+            heating_type = self.room_heating_type_var.get().strip()
+
+            if heating_type:
+                data["heating_type"] = heating_type
+
+            # Ventanas: estado de apertura.
+            data["windows_open"] = bool(
+                self.room_windows_open_var.get()
+            )
+
+            # Caudal manual de ventilación por ventanas (m³/h).
+            flow = self.room_manual_flow_var.get().strip()
+
+            data["window_airflow_m3_h"] = (
+                self._to_float(flow)
+                if flow else None
+            )
+
+            if not data["name"]:
+                raise ValueError(
+                    "El nombre no puede estar vacío."
+                )
+
+            # Parámetros 2N-Hygro de la estancia (opcionales; None = usar global)
+            buf_str = self.room_hygro_buffer_var.get().strip()
+            data["hygroscopic_buffer_factor"] = self._to_float(buf_str) if buf_str else None
+            if data["hygroscopic_buffer_factor"] is not None and data["hygroscopic_buffer_factor"] < 1.0:
+                raise ValueError("El factor de amortiguamiento higroscópico debe ser >= 1.0.")
+
+            coup_str = self.room_coupling_h_var.get().strip()
+            data["internal_coupling_w_m2k"] = self._to_float(coup_str) if coup_str else None
+            if data["internal_coupling_w_m2k"] is not None and data["internal_coupling_w_m2k"] <= 0.0:
+                raise ValueError("El acoplamiento aire-masa debe ser positivo.")
+
+            sfrac_str = self.room_solar_mass_frac_var.get().strip()
+            data["solar_mass_fraction"] = self._to_float(sfrac_str) if sfrac_str else None
+            if data["solar_mass_fraction"] is not None and not (0.0 <= data["solar_mass_fraction"] <= 1.0):
+                raise ValueError("La fracción solar a masa debe estar entre 0 y 1.")
+
+            data["finish_profile"] = self.room_finish_profile_var.get()
+
+            # Nombres únicos.
+            for idx, existing in enumerate(
+                self.cfg.get("rooms", [])
+            ):
+
+                if idx == self._current_room_index:
+                    continue
+
+                if (
+                    existing.get("name", "").strip().lower()
+                    == data["name"].lower()
+                ):
+                    raise ValueError(
+                        "Ya existe una estancia con ese nombre."
+                    )
+
+            # Geometría.
+            for key in ("height", "floor_area"):
+
+                if data[key] <= 0:
+                    raise ValueError(
+                        "%s debe ser positivo." % key
+                    )
+
+            # Parámetros no negativos.
+            non_negative = (
+                "window_area",
+                "window_u",
+                "wall_area",
+                "wall_u",
+                "roof_area",
+                "roof_u",
+                "floor_exposed_area",
+                "floor_u",
+                "air_changes_h",
+                "thermal_mass_j_m2k",
+                "people",
+                "internal_gain_w",
+                "dehumidifier_l_day",
+                "dehumidifier_power_kw",
+                "heater_kw",
+                "window_opening_area_m2"
+            )
+
+            for key in non_negative:
+
+                if data.get(key, 0) < 0:
+                    raise ValueError(
+                        "%s no puede ser negativo." % key
+                    )
+
+            if not 0 <= data["wind_factor"] <= 1:
+                raise ValueError(
+                    "El factor de viento debe estar entre 0 y 1."
+                )
+
+            if not 0 < data["window_discharge_coefficient"] <= 1:
+                raise ValueError(
+                    "El coeficiente de descarga debe estar entre 0 y 1."
+                )
+
+            if (
+                data["windows_open"]
+                and (data["window_area"] * data.get("window_open_ratio", 0.5)) <= 0
+                and data["window_airflow_m3_h"] is None
+            ):
+                raise ValueError(
+                    "Si las ventanas están abiertas, la estancia debe tener superficie acristalada "
+                    "con fracción de apertura > 0 o un caudal manual."
+                )
+
+            if data.get("heating_type") not in (
+                None,
+                "butane",
+                "electric",
+                "heat_pump"
+            ):
+                raise ValueError(
+                    "El tipo de calefacción no es válido."
+                )
+
+            return data
+
+        except Exception as exc:
+
+            messagebox.showerror(
+                "Datos de estancia",
+                str(exc)
+            )
+
+            return None
+
+
+    def _commit_room_form(self):
+        """Valida y guarda el formulario en la estancia actual."""
+        data = self._collect_room_form()
+
+        if data is None:
+            return False
+
+        old_room = copy.deepcopy(
+            self.cfg["rooms"][self._current_room_index]
+        )
+
+        old_name = old_room.get("name")
+
+        if data != old_room:
+
+            self.cfg["rooms"][self._current_room_index] = data
+
+            self._invalidate_simulation()
+
+        new_name = data["name"]
+
+        if old_name != new_name:
+
+            for connection in self.cfg.get("connections", []):
+
+                if connection.get("room_a") == old_name:
+                    connection["room_a"] = new_name
+
+                if connection.get("room_b") == old_name:
+                    connection["room_b"] = new_name
+
+            self._refresh_connections()
+            self._invalidate_simulation()
+
+        return True
+
+
+    def _save_room_form(self):
+        if self._commit_room_form():
+            self._load_room_form()
+            self._refresh_rooms()
+            messagebox.showinfo("Estancia", "Cambios guardados.")
+
+
+    def _next_room(self):
+        if self._current_room_index >= len(self.cfg["rooms"]) - 1:
+            return
+        if not self._commit_room_form():
+            return
+        self._current_room_index += 1
+        self._load_room_form()
+
+
+    def _prev_room(self):
+        if self._current_room_index <= 0:
+            return
+        if not self._commit_room_form():
+            return
+        self._current_room_index -= 1
+        self._load_room_form()
+
+
+    def _add_room(self):
+        new_room = {
+            "name": "NUEVA_%d" % (
+                len(self.cfg["rooms"]) + 1
+            ),
+
+            "height": 2.6,
+            "floor_area": 15.0,
+
+            "window_area": 0.0,
+            "window_u": 2.4,
+
+            "wall_area": 20.0,
+            "wall_u": 1.1,
+
+            "roof_area": 0.0,
+            "roof_u": 0.85,
+
+            "floor_exposed_area": 0.0,
+            "floor_u": 1.6,
+
+            "air_changes_h": self.cfg.get(
+                "air_changes_h",
+                0.35
+            ),
+
+            "thermal_mass_j_m2k": self.cfg.get(
+                "thermal_mass_j_m2k",
+                100000.0
+            ),
+
+            "people": 0,
+            "internal_gain_w": 0.0,
+
+            # No se presupone la existencia de equipos.
+            "heater_enabled": False,
+            "heater_kw": 0.0,
+            "heating_type": self.cfg.get(
+                "heating_type",
+                "butane"
+            ),
+
+            "dehumidifier_enabled": False,
+            "dehumidifier_l_day": 0.0,
+            "dehumidifier_power_kw": 0.0,
+
+            "hygroscopic_buffer_factor": None,
+            "internal_coupling_w_m2k": None,
+            "solar_mass_fraction": None,
+            "finish_profile": "Personalizado",
+
+            # Ventanas.
+            "windows_open": False,
+            "window_opening_area_m2": 0.0,
+            "window_airflow_m3_h": None,
+            "wind_factor": 0.60,
+            "window_discharge_coefficient": 0.60
+        }
+
+        self.cfg["rooms"].append(new_room)
+
+        self._current_room_index = (
+            len(self.cfg["rooms"]) - 1
+        )
+
+        self._load_room_form()
+        self._refresh_rooms()
+        self._invalidate_simulation()
+
+
+    def _delete_room(self):
+        if len(self.cfg["rooms"]) <= 1:
+            messagebox.showwarning(
+                "Estancias", "Debe quedar al menos una estancia.")
+            return
+        room_name = self.cfg["rooms"][self._current_room_index].get("name")
+        if not messagebox.askyesno(
+                "Eliminar", "¿Eliminar la estancia '%s'?" % room_name):
+            return
+        del self.cfg["rooms"][self._current_room_index]
+        self.cfg["connections"] = [
+            c for c in self.cfg.get("connections", [])
+            if c.get("room_a") != room_name and c.get("room_b") != room_name
+        ]
+        self._current_room_index = max(0, self._current_room_index - 1)
+        self._load_room_form()
+        self._refresh_connections()
+        self._refresh_rooms()
+        self._invalidate_simulation()
+
+    # -----------------------------------------------------------------------
+    # PESTAÑA DE CONEXIONES
+    # -----------------------------------------------------------------------
+
+    def _build_connections_tab(self):
+        frame = self.tab_connections
+
+        # Panel inferior de edición en línea (anclado abajo para que nunca desaparezca)
+        edit_box = ttk.LabelFrame(frame, text="Editar o añadir conexión")
+        edit_box.pack(side="bottom", fill="x", padx=8, pady=6)
+
+        row1 = ttk.Frame(edit_box)
+        row1.pack(fill="x", padx=6, pady=4)
+
+        self.conn_a_var = tk.StringVar()
+        self.conn_b_var = tk.StringVar()
+        self.conn_type_var = tk.StringVar(value="open")
+
+        ttk.Label(row1, text="Estancia A:").pack(side="left", padx=2)
+        self.conn_a_combo = ttk.Combobox(
+            row1, textvariable=self.conn_a_var, state="readonly", width=16
+        )
+        self.conn_a_combo.pack(side="left", padx=4)
+
+        ttk.Label(row1, text="Estancia B:").pack(side="left", padx=2)
+        self.conn_b_combo = ttk.Combobox(
+            row1, textvariable=self.conn_b_var, state="readonly", width=16
+        )
+        self.conn_b_combo.pack(side="left", padx=4)
+
+        ttk.Label(row1, text="Tipo:").pack(side="left", padx=2)
+        ttk.Combobox(
+            row1,
+            textvariable=self.conn_type_var,
+            values=("open", "ajar", "closed_gap", "custom"),
+            state="readonly",
+            width=12
+        ).pack(side="left", padx=4)
+
+        row2 = ttk.Frame(edit_box)
+        row2.pack(fill="x", padx=6, pady=4)
+
+        self.conn_factor_var = tk.StringVar(value="0.5")
+        self.conn_flow_var = tk.StringVar(value="")
+
+        ttk.Label(row2, text="Factor transf. vent. (0-1):").pack(side="left", padx=2)
+        ttk.Entry(row2, textvariable=self.conn_factor_var, width=8).pack(side="left", padx=4)
+
+        ttk.Label(row2, text="Caudal custom m³/h (opcional):").pack(side="left", padx=2)
+        ttk.Entry(row2, textvariable=self.conn_flow_var, width=10).pack(side="left", padx=4)
+
+        btns = ttk.Frame(edit_box)
+        btns.pack(fill="x", padx=6, pady=(2, 6))
+
+        ttk.Button(
+            btns, text="Añadir como nueva", command=self._add_connection
+        ).pack(side="left", padx=4)
+
+        ttk.Button(
+            btns, text="Actualizar seleccionada", command=self._edit_connection
+        ).pack(side="left", padx=4)
+
+        ttk.Button(
+            btns, text="Eliminar seleccionada", command=self._delete_connection
+        ).pack(side="left", padx=4)
+
+        # Tabla superior de conexiones
+        cols = ("room_a", "room_b", "type", "ventilation_transfer_factor", "airflow_m3_h")
+        tree_container = ttk.Frame(frame)
+        tree_container.pack(side="top", fill="both", expand=True, padx=8, pady=6)
+
+        self.connection_tree = ttk.Treeview(
+            tree_container, columns=cols, show="headings", height=6
+        )
+
+        headings = {
+            "room_a": "Estancia A",
+            "room_b": "Estancia B",
+            "type": "Tipo",
+            "ventilation_transfer_factor": "Factor transf.",
+            "airflow_m3_h": "Caudal custom m³/h"
+        }
+        widths = {
+            "room_a": 130, "room_b": 130, "type": 100,
+            "ventilation_transfer_factor": 115, "airflow_m3_h": 140
+        }
+
+        for col in cols:
+            self.connection_tree.heading(col, text=headings[col])
+            self.connection_tree.column(col, width=widths[col], anchor="center")
+
+        scroll_y = tk.Scrollbar(
+            tree_container, orient="vertical",
+            command=self.connection_tree.yview, width=16
+        )
+        self.connection_tree.configure(yscrollcommand=scroll_y.set)
+        self.connection_tree.pack(side="left", fill="both", expand=True)
+        scroll_y.pack(side="right", fill="y")
+
+        self.connection_tree.bind("<<TreeviewSelect>>", self._on_connection_selected)
+
+    def _refresh_connections(self):
+        room_names = [r.get("name", "") for r in self.cfg.get("rooms", [])]
+        if hasattr(self, "conn_a_combo"):
+            self.conn_a_combo["values"] = room_names
+            self.conn_b_combo["values"] = room_names
+            if room_names and self.conn_a_var.get() not in room_names:
+                self.conn_a_var.set(room_names[0])
+            if len(room_names) > 1 and self.conn_b_var.get() not in room_names:
+                self.conn_b_var.set(room_names[1])
+
+        for item in self.connection_tree.get_children():
+            self.connection_tree.delete(item)
+
+        for idx, conn in enumerate(self.cfg.get("connections", [])):
+            self.connection_tree.insert(
+                "", "end", iid=str(idx),
+                values=(
+                    conn.get("room_a", ""),
+                    conn.get("room_b", ""),
+                    conn.get("type", ""),
+                    conn.get("ventilation_transfer_factor", 0.5),
+                    conn.get("airflow_m3_h", conn.get("flow_m3_h", ""))
+                )
+            )
+
+    def _on_connection_selected(self, event=None):
+        sel = self.connection_tree.selection()
+        if not sel:
+            return
+        conn = self.cfg["connections"][int(sel[0])]
+        self.conn_a_var.set(conn.get("room_a", ""))
+        self.conn_b_var.set(conn.get("room_b", ""))
+        self.conn_type_var.set(conn.get("type", "open"))
+        self.conn_factor_var.set(str(conn.get("ventilation_transfer_factor", 0.5)))
+        flow = conn.get("airflow_m3_h", conn.get("flow_m3_h"))
+        self.conn_flow_var.set("" if flow is None else str(flow))
+
+    def _parse_connection_inputs(self):
+        room_a = self.conn_a_var.get().strip()
+        room_b = self.conn_b_var.get().strip()
+        ctype = self.conn_type_var.get().strip() or "open"
+
+        if not room_a or not room_b:
+            raise ValueError("Debes seleccionar ambas estancias.")
+        if room_a == room_b:
+            raise ValueError("Una conexión debe unir dos estancias diferentes.")
+
+        factor = self._to_float(self.conn_factor_var.get())
+        if not 0.0 <= factor <= 1.0:
+            raise ValueError("El factor de transferencia debe estar entre 0 y 1.")
+
+        flow_str = self.conn_flow_var.get().strip()
+        flow = self._to_float(flow_str) if flow_str else None
+        if flow is not None and flow < 0:
+            raise ValueError("El caudal personalizado no puede ser negativo.")
+        if ctype == "custom" and flow is None:
+            raise ValueError("Debes indicar un caudal m³/h para tipo 'custom'.")
+
+        return {
+            "room_a": room_a,
+            "room_b": room_b,
+            "type": ctype,
+            "ventilation_transfer_factor": factor,
+            "airflow_m3_h": flow
+        }
+
+    def _add_connection(self):
+        try:
+            conn = self._parse_connection_inputs()
+            self.cfg.setdefault("connections", []).append(conn)
+            self._refresh_connections()
+            self._invalidate_simulation()
+        except Exception as exc:
+            messagebox.showerror("Conexión", str(exc))
+    def _edit_connection(self):
+        sel = self.connection_tree.selection()
+        if not sel:
+            messagebox.showwarning("Conexiones", "Selecciona primero una fila de la tabla.")
+            return
+        try:
+            conn = self._parse_connection_inputs()
+            self.cfg["connections"][int(sel[0])] = conn
+            self._refresh_connections()
+            self._invalidate_simulation()
+        except Exception as exc:
+            messagebox.showerror("Conexión", str(exc))
+
+    def _delete_connection(self):
+        sel = self.connection_tree.selection()
+        if not sel:
+            return
+        del self.cfg["connections"][int(sel[0])]
+        self._refresh_connections()
+        self._invalidate_simulation()
+
+    # -----------------------------------------------------------------------
+    # PESTAÑA DE PERFIL EXTERIOR
+    # -----------------------------------------------------------------------
+
+    def _build_weather_tab(self):
+        frame = self.tab_weather
+
+        toolbar = ttk.Frame(frame)
+        toolbar.pack(side="top", fill="x", padx=8, pady=6)
+
+        ttk.Button(
+            toolbar,
+            text="Obtener perfil de Internet (próximas 24 h)",
+            command=self._download_weather
+        ).pack(side="left", padx=4)
+
+        # Panel inferior de edición en línea de la hora seleccionada
+        edit_box = ttk.LabelFrame(frame, text="Editar hora seleccionada")
+        edit_box.pack(side="bottom", fill="x", padx=8, pady=6)
+
+        self.wx_selected_label = ttk.Label(edit_box, text="Hora: --")
+        self.wx_selected_label.pack(anchor="w", padx=6, pady=(4, 2))
+
+        grid_wx = ttk.Frame(edit_box)
+        grid_wx.pack(fill="x", padx=6, pady=4)
+
+        self.wx_edit_vars = {}
+        wx_fields = [
+            ("temp", "T ext (°C):"),
+            ("rh", "HR (%):"),
+            ("ghi", "GHI:"),
+            ("dni", "DNI:"),
+            ("dhi", "DHI:"),
+            ("wind", "Viento m/s:"),
+            ("dir", "Dir °:")
+        ]
+
+        for idx_w, (k_w, lbl_w) in enumerate(wx_fields):
+            r_pos = idx_w // 4
+            c_pos = (idx_w % 4) * 2
+            ttk.Label(grid_wx, text=lbl_w).grid(
+                row=r_pos, column=c_pos, sticky="w", padx=3, pady=3
+            )
+            v_w = tk.StringVar()
+            self.wx_edit_vars[k_w] = v_w
+            ttk.Entry(grid_wx, textvariable=v_w, width=8).grid(
+                row=r_pos, column=c_pos + 1, sticky="w", padx=4, pady=3
+            )
+
+        ttk.Button(
+            edit_box, text="Aplicar cambios a la hora seleccionada",
+            command=self._apply_weather_edit
+        ).pack(anchor="w", padx=6, pady=(2, 6))
+
+        # Tabla superior de 24 horas
+        container = ttk.Frame(frame)
+        container.pack(side="top", fill="both", expand=True, padx=8, pady=4)
+
+        columns = ("time", "temp", "rh", "ghi", "dni", "dhi", "wind", "direction")
+        self.weather_tree = ttk.Treeview(
+            container, columns=columns, show="headings", height=10
+        )
+
+        headings = {
+            "time": "Hora", "temp": "T °C", "rh": "HR %",
+            "ghi": "GHI", "dni": "DNI", "dhi": "DHI",
+            "wind": "Viento", "direction": "Dir °"
+        }
+        widths = {
+            "time": 125, "temp": 70, "rh": 70, "ghi": 75,
+            "dni": 75, "dhi": 75, "wind": 75, "direction": 75
+        }
+
+        for column in columns:
+            self.weather_tree.heading(column, text=headings[column])
+            self.weather_tree.column(column, width=widths[column], anchor="center", stretch=False)
+
+        scroll_y = tk.Scrollbar(
+            container, orient="vertical", command=self.weather_tree.yview, width=16
+        )
+        scroll_x = tk.Scrollbar(
+            container, orient="horizontal", command=self.weather_tree.xview, width=16
+        )
+        self.weather_tree.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
+
+        self.weather_tree.grid(row=0, column=0, sticky="nsew")
+        scroll_y.grid(row=0, column=1, sticky="ns")
+        scroll_x.grid(row=1, column=0, sticky="ew")
+
+        container.grid_rowconfigure(0, weight=1)
+        container.grid_columnconfigure(0, weight=1)
+
+        self.weather_tree.bind("<<TreeviewSelect>>", self._on_weather_selected)
+
+    def _on_weather_selected(self, event=None):
+        sel = self.weather_tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        row = self.cfg["weather"][idx]
+        self.wx_selected_label.configure(text="Editando índice horario: %02d" % idx)
+        self.wx_edit_vars["temp"].set(str(row[1]))
+        self.wx_edit_vars["rh"].set(str(row[2]))
+        self.wx_edit_vars["ghi"].set(str(row[3]))
+        self.wx_edit_vars["dni"].set("" if len(row) <= 6 or row[6] is None else str(row[6]))
+        self.wx_edit_vars["dhi"].set("" if len(row) <= 7 or row[7] is None else str(row[7]))
+        self.wx_edit_vars["wind"].set(str(row[4] if len(row) > 4 else 0.0))
+        self.wx_edit_vars["dir"].set(str(row[5] if len(row) > 5 else 0.0))
+
+    def _apply_weather_edit(self):
+        sel = self.weather_tree.selection()
+        if not sel:
+            messagebox.showwarning("Perfil exterior", "Selecciona primero una fila horaria.")
+            return
+        try:
+            idx = int(sel[0])
+            row = self.cfg["weather"][idx]
+            temp = self._to_float(self.wx_edit_vars["temp"].get())
+            rh = self._to_float(self.wx_edit_vars["rh"].get())
+            ghi = self._to_float(self.wx_edit_vars["ghi"].get())
+            wind = self._to_float(self.wx_edit_vars["wind"].get())
+            direction = self._to_float(self.wx_edit_vars["dir"].get())
+
+            dni_s = self.wx_edit_vars["dni"].get().strip()
+            dhi_s = self.wx_edit_vars["dhi"].get().strip()
+            dni = self._to_float(dni_s) if dni_s else None
+            dhi = self._to_float(dhi_s) if dhi_s else None
+
+            if not 0 <= rh <= 100:
+                raise ValueError("La HR debe estar entre 0 y 100 %.")
+            if ghi < 0 or wind < 0 or (dni is not None and dni < 0) or (dhi is not None and dhi < 0):
+                raise ValueError("La radiación y el viento no pueden ser negativos.")
+            if not 0 <= direction <= 360:
+                raise ValueError("La dirección debe estar entre 0 y 360°.")
+
+            self.cfg["weather"][idx] = [int(row[0]), temp, rh, ghi, wind, direction, dni, dhi]
+            self._invalidate_simulation()
+            self._refresh_weather()
+        except Exception as exc:
+            messagebox.showerror("Perfil exterior", str(exc))
+
+    def _refresh_weather(self):
+        for item in self.weather_tree.get_children():
+            self.weather_tree.delete(item)
+
+        rows = self.cfg.get("weather", [])
+        timestamps = self.cfg.get("weather_times", [])
+
+        for idx, row in enumerate(rows):
+
+            if idx < len(timestamps):
+                time_label = str(timestamps[idx])
+            else:
+                time_label = "%02d:00" % int(row[0])
+
+            dni = (
+                row[6]
+                if len(row) > 6 and row[6] is not None
+                else ""
+            )
+
+            dhi = (
+                row[7]
+                if len(row) > 7 and row[7] is not None
+                else ""
+            )
+
+            self.weather_tree.insert(
+                "",
+                "end",
+                iid=str(idx),
+                values=(
+                    time_label,
+                    row[1],
+                    row[2],
+                    row[3],
+                    dni,
+                    dhi,
+                    row[4] if len(row) > 4 else 0.0,
+                    row[5] if len(row) > 5 else 0.0
+                )
+            )
+
+    def _download_weather(self):
+        """
+        Descarga las próximas 24 horas de condiciones meteorológicas
+        usando la latitud y longitud de la configuración general.
+        """
+
+        try:
+            self._collect_main_fields()
+
+            validate_config(self.cfg)
+
+            downloaded = fetch_open_meteo_weather(
+                self.cfg,
+                forecast_hours=24
+            )
+
+            self.cfg.update(downloaded)
+
+            # La fecha de referencia queda alineada con el perfil descargado.
+            if self.cfg.get("weather_times"):
+                self.cfg["solar_date"] = (
+                    self.cfg["weather_times"][0][:10]
+                )
+
+            # Actualiza el control de fecha de la configuración general.
+            if "solar_date" in self.general_vars:
+                self.general_vars["solar_date"].set(
+                    self.cfg["solar_date"]
+                )
+
+            self._invalidate_simulation()
+            self._refresh_weather()
+
+            times = self.cfg["weather_times"]
+
+            messagebox.showinfo(
+                "Perfil meteorológico",
+                "Perfil descargado correctamente.\n\n"
+                "Inicio: %s\n"
+                "Fin: %s\n"
+                "Horas: %d\n"
+                "Zona horaria: %s"
+                % (
+                    times[0],
+                    times[-1],
+                    len(times),
+                    self.cfg.get("weather_timezone", "")
+                )
+            )
+
+        except Exception as exc:
+
+            messagebox.showerror(
+                "Descarga meteorológica",
+                str(exc)
+            )
+
+    # -----------------------------------------------------------------------
+    # LECTURA DE CONFIGURACION GENERAL
+    # -----------------------------------------------------------------------
+
+    def _collect_main_fields(self):
+        """
+        Actualiza directamente las claves del JSON desde la pestaña general.
+        """
+
+        before = copy.deepcopy(self.cfg)
+
+        for key, var in self.general_vars.items():
+
+            value = var.get().strip()
+
+            if key in (
+                "heating_type",
+                "solar_date"
+            ):
+                self.cfg[key] = value
+
+            elif key in (
+                "occupancy_start",
+                "occupancy_end"
+            ):
+                self.cfg[key] = self._to_int(value)
+
+            elif key == "altitude_m":
+
+                self.cfg[key] = (
+                    None if not value
+                    else self._to_float(value)
+                )
+
+            else:
+                self.cfg[key] = self._to_float(value)
+
+        # Parámetros booleanos.
+        for key, var in self.general_bool_vars.items():
+            self.cfg[key] = bool(var.get())
+
+        profile = self.general_thermal_profile_var.get()
+
+        mass_value = float(
+            self.cfg["thermal_mass_j_m2k"]
+        )
+
+        if profile in THERMAL_MASS_PRESETS:
+
+            expected = THERMAL_MASS_PRESETS[profile]
+
+            if abs(mass_value - expected) > 1e-6:
+                profile = "Personalizada"
+
+        self.cfg["thermal_mass_profile"] = profile
+
+        if self.cfg != before:
+            self._invalidate_simulation()
+
+        # Validación horaria.
+        for key in ("occupancy_start", "occupancy_end"):
+
+            if not 0 <= int(self.cfg[key]) <= 23:
+                raise ValueError(
+                    "%s debe estar comprendida entre 0 y 23."
+                    % key
+                )
+
+        if self.cfg["solar_date"]:
+            date.fromisoformat(
+                str(self.cfg["solar_date"])[:10]
+            )
+
+    # -----------------------------------------------------------------------
+    # SIMULACION
+    # -----------------------------------------------------------------------
+
+    def _run(self):
+        import time
+        try:
+            t0 = time.perf_counter()
+            if not self._ensure_simulation():
+                return
+
+            t1 = time.perf_counter()
+
+            self._show_results(
+                self.last_simulation
+            )
+
+            t2 = time.perf_counter()
+
+            self._plot(
+                self.last_simulation
+            )
+
+            t3 = time.perf_counter()
+
+            print("Simulación: {:.3f} s".format(t1 - t0))
+            print("Texto: {:.3f} s".format(t2 - t1))
+            print("Gráfico: {:.3f} s".format(t3 - t2))
+
+        except Exception as exc:
+            messagebox.showerror(
+                "Error de simulación",
+                str(exc)
+            )
+
+    def _invalidate_simulation(self, *args):
+        """
+        Marca los resultados como obsoletos cuando cambia
+        algún parámetro físico o de configuración.
+
+        No se ejecuta al cambiar el selector de estancia.
+        """
+
+        if getattr(self, "_suspend_invalidation", False):
+            return
+        self._simulation_valid = False
+        if hasattr(self, "btn_simulate"):
+            self.btn_simulate.configure(
+                text="Simular 24 h (pendiente)*",
+                bg="#d97706",
+                activebackground="#b45309"
+            )
+
+    def _ensure_simulation(self, force_recalculate=True):
+        """
+        Ejecuta la simulación completa solamente si es necesario.
+
+        Si cambia únicamente la selección de estancia,
+        reutiliza los resultados almacenados.
+        """
+        if not self._commit_room_form():
+            return False
+
+        self._collect_main_fields()
+        validate_config(self.cfg)
+
+        current_signature = self.simulation_signature(
+            self.cfg, hours=24, substep_minutes=5
+        )
+
+        need_calc = (
+            self.full_simulation is None
+            or (
+                force_recalculate
+                and (not self._simulation_valid or current_signature != self._simulation_cache_signature)
+            )
+        )
+        # Siempre simula la vivienda completa.
+        if need_calc:
+            import time
+            t_start = time.perf_counter()
+            if getattr(self, "observations", None):
+                self.full_simulation = simulate_with_assimilation(
+                    self.cfg,
+                    observations=self.observations,
+                    selected_room=None,
+                    hours=24,
+                    substep_minutes=5,
+                    auto_calibrate=True
+                )
+                if "calibrated_config" in self.full_simulation:
+                    self.cfg = self.full_simulation["calibrated_config"]
+            else:
+                self.full_simulation = simulate(
+                    self.cfg,
+                    selected_room=None,
+                    hours=24,
+                    substep_minutes=5
+                )
+
+            elapsed = time.perf_counter() - t_start
+            try:
+                with open("perfil_ejecucion.txt", "a", encoding="utf-8") as f_log:
+                    f_log.write(
+                        "[%s] Simulación 24h completada en %.3f s\n"
+                        % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), elapsed)
+                    )
+            except Exception:
+                pass
+
+            self._simulation_cache_signature = current_signature
+            self._mark_simulation_clean()
+
+        # Selecciona solamente la vista que se presenta.
+        choice = self.room_choice.get()
+        selected_room = None if choice == "TODA LA VIVIENDA" else choice
+        self.last_simulation = select_simulation_view(
+            self.full_simulation, selected_room
+        )
+        return True
+
+    def _mark_simulation_clean(self):
+        self._simulation_valid = True
+        if hasattr(self, "btn_simulate"):
+            self.btn_simulate.configure(
+                text="Simular 24 h",
+                bg="#2e7d32",
+                activebackground="#1b5e20"
+            )
+
+    def _on_room_choice_changed(self, event=None):
+        """Cambia la estancia visualizada; avisa si hay cambios pendientes sin simular."""
+        if self.full_simulation is None:
+            self._run()
+            return
+
+        recalc = False
+        if not self._simulation_valid:
+            recalc = messagebox.askyesno(
+                "Cambios pendientes",
+                "Has modificado parámetros desde la última simulación.\n\n"
+                "¿Deseas volver a calcular ahora antes de mostrar esta estancia?\n"
+                "(Pulsa 'No' para ver los resultados anteriores sin perder tus cambios)."
+            )
+
+        try:
+            choice = self.room_choice.get()
+            selected_room = None if choice == "TODA LA VIVIENDA" else choice
+
+            if recalc:
+                if not self._ensure_simulation(force_recalculate=True):
+                    return
+            else:
+                self.last_simulation = select_simulation_view(
+                    self.full_simulation, selected_room
+                )
+
+            self._show_results(self.last_simulation)
+            self._plot(self.last_simulation)
+        except Exception as exc:
+            messagebox.showerror("Vista de estancia", str(exc))
+
+    def simulation_signature(self, config, hours=24, substep_minutes=5):
+        """
+        Genera una huella determinista de la configuración de simulación.
+
+        La huella cambia cuando cambia cualquier dato del JSON,
+        el número de horas o el intervalo de integración.
+
+        No incluye la selección de estancia: cambiar la vista no
+        invalida los resultados calculados.
+        """
+
+        payload = {
+            "config": config,
+            "hours": int(hours),
+            "substep_minutes": float(substep_minutes)
+        }
+
+        serialized = json.dumps(
+            payload,
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":")
+        )
+
+        return hashlib.sha256(
+            serialized.encode("utf-8")
+        ).hexdigest()
+
+    # -----------------------------------------------------------------------
+    # PRESENTACION DE RESULTADOS
+    # -----------------------------------------------------------------------
+
+    def _show_results(self, sim):
+        rows = sim.get("results", [])
+
+        if not rows:
+            self.summary.delete("1.0", "end")
+            self.summary.insert(
+                "end",
+                "La simulación no ha generado resultados."
+            )
+            return
+
+        mean_t = sum(x["tin"] for x in rows) / len(rows)
+        mean_rh = sum(x["rh"] for x in rows) / len(rows)
+        mean_wet_bulb = sum(
+            row.get("wet_bulb_c", row.get("tin", 0.0))
+            for row in rows
+        ) / len(rows)
+        mean_t_mass = sum(x.get("mass_temperature", x["tin"]) for x in rows) / len(rows)
+        glass_cond_kg = sum(x.get("glass_condensate_kg", 0.0) for x in rows)
+
+        cond_h = sum(
+            1 for x in rows
+            if x.get("condensation", False)
+        )
+
+        vent = sum(x.get("vent_min", 0) for x in rows)
+        dehum = sum(x.get("dehum_min", 0) for x in rows)
+        heat = sum(x.get("heat_min", 0) for x in rows)
+
+        dehum_kg = sum(
+            x.get("dehum_kg", 0)
+            for x in rows
+        )
+
+        condensate_kg = sum(
+            x.get("condensate_kg", 0)
+            for x in rows
+        )
+
+        heater_kwh = sum(
+            x.get("heater_kwh", 0)
+            for x in rows
+        )
+
+        heater_kwh_th = sum(
+            x.get("heater_kwh_th", 0)
+            for x in rows
+        )
+
+        fuel_kg = sum(
+            x.get("heater_butane_kg", 0)
+            for x in rows
+        )
+
+        txt = (
+            "RESULTADOS: %s\n" % sim.get("room", "Simulación") +
+            "Volumen: %.1f m³ | UA: %.1f W/K | "
+            "Capacidad térmica: %.2f MJ/K\n" %
+            (
+                sim.get("volume", 0),
+                sim.get("ua", 0),
+                sim.get("capacity", 0) / 1e6
+            ) +
+            "T aire media: %.1f °C | T masa térmica media: %.1f °C | HR media: %.1f %%\n" %
+            (mean_t, mean_t_mass, mean_rh) +
+            "Temperatura de bulbo húmedo media: %.1f °C\n" %
+            mean_wet_bulb +
+            "Horas con riesgo de condensación superficial: %d\n" %
+            cond_h +
+            "Ventilación adicional: %.0f min/día\n" % vent +
+            "Deshumidificador: %.0f min/día | Agua extraída: %.2f L\n" %
+            (dehum, dehum_kg) +
+            "Condensación total: %.3f kg (en vidrios: %.3f kg)\n" %
+            (condensate_kg, glass_cond_kg) +
+            "Calefacción: %.0f min/día\n" % heat +
+            "Energía térmica suministrada: %.2f kWh\n" %
+            heater_kwh_th +
+            "Energía consumida: %.2f kWh\n" % heater_kwh +
+            "Combustible butano: %.3f kg\n" % fuel_kg +
+            "Temperatura final: %.1f °C | HR final: %.1f %%\n\n" %
+            (rows[-1]["tin"], rows[-1]["rh"])
+        )
+
+        # Encabezado de las columnas de resultados horarios.
+        txt += (
+            "Hora  T ext  T aire T masa  HR int  TBH   Rocío  Superf.  "
+            "Vent  Desh  Cal  Cond.\n"
+        )
+
+        for row in rows:
+            txt += (
+                "%02d   %5.1f  %6.1f %6.1f  %6.1f  %5.1f  %6.1f  "
+                "%6.1f  %4.0f  %4.0f  %4.0f  %5.3f\n"
+                % (
+                    row.get("hour", 0),
+                    row.get("tout", 0),
+                    row.get("tin", 0),
+                    row.get("mass_temperature", row.get("tin", 0)),
+                    row.get("rh", 0),
+                    row.get("wet_bulb_c", 0),
+                    row.get("dew", 0),
+                    row.get("surface", 0),
+                    row.get("vent_min", 0),
+                    row.get("dehum_min", 0),
+                    row.get("heat_min", 0),
+                    row.get("condensate_kg", 0)
+                )
+            )
+
+        # Información adicional por estancia, si la devuelve el motor.
+        room_results = sim.get("room_results", {})
+
+        if room_results:
+            txt += "\nRESULTADOS POR ESTANCIA\n"
+
+            for room_name, room_data in room_results.items():
+                txt += (
+                    "%s: T %.1f °C | HR %.1f %% | "
+                    "Condensados %.3f kg\n"
+                    % (
+                        room_name,
+                        room_data.get("tin", 0),
+                        room_data.get("rh", 0),
+                        room_data.get("condensate_kg", 0)
+                    )
+                )
+
+        self.summary.delete("1.0", "end")
+        self.summary.insert("end", txt)
+
+    # -----------------------------------------------------------------------
+    # GRAFICAS
+    # -----------------------------------------------------------------------
+
+    def _plot(self, sim):
+        for child in self.plot_frame.winfo_children():
+            child.destroy()
+
+        try:
+            import matplotlib
+            matplotlib.use("TkAgg")
+            from matplotlib.figure import Figure
+            from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+
+            rows = sim.get("results", [])
+            x = [row.get("hour", i) for i, row in enumerate(rows)]
+
+            fig = Figure(figsize=(8.6, 4.4), dpi=90)
+            fig.subplots_adjust(bottom=0.28, top=0.94, left=0.08, right=0.91)
+
+            ax = fig.add_subplot(111)
+
+            # Curvas de temperatura
+            l_tin, = ax.plot(x, [r.get("tin", 0) for r in rows], label="T aire", linewidth=1.6)
+            l_tmass, = ax.plot(x, [r.get("mass_temperature", r.get("tin", 0)) for r in rows], linestyle="-.", label="T masa")
+            l_tout, = ax.plot(x, [r.get("tout", 0) for r in rows], label="T ext")
+            l_dew, = ax.plot(x, [r.get("dew", 0) for r in rows], label="Rocío")
+            l_tbh, = ax.plot(x, [r.get("wet_bulb_c", 0) for r in rows], label="TBH")
+            l_surf, = ax.plot(x, [r.get("surface", 0) for r in rows], label="T superf.")
+
+            ax.set_xlabel("Hora", fontsize=8)
+            ax.set_ylabel("Temperatura (°C)", fontsize=8)
+            ax.tick_params(labelsize=8)
+            ax.grid(True, alpha=0.4)
+
+            # Eje derecho: HR (%) y barras de activación (0-100%, altura máx ~18%)
+            ax_rh = ax.twinx()
+            ax_rh.set_ylim(0, 100)
+            ax_rh.set_ylabel("HR (%) / Actividad", fontsize=8)
+            ax_rh.tick_params(labelsize=8)
+
+            l_rh, = ax_rh.plot(
+                x, [r.get("rh", 0) for r in rows],
+                color="#6a1b9a", linestyle="--", marker="o", markersize=2.5,
+                label="HR int (%)"
+            )
+
+            # Barras semitransparentes (altura máxima 18% del eje)
+            heat_h = [min(18.0, (r.get("heat_min", 0) / 60.0) * 18.0) for r in rows]
+            dehum_h = [min(18.0, (r.get("dehum_min", 0) / 60.0) * 18.0) for r in rows]
+            vent_h = [min(18.0, (r.get("vent_min", 0) / 60.0) * 18.0) for r in rows]
+
+            b_heat = ax_rh.bar(
+                [h - 0.25 for h in x], heat_h, width=0.25,
+                color="#e53935", alpha=0.24, label="Calef."
+            )
+            b_dehum = ax_rh.bar(
+                x, dehum_h, width=0.25,
+                color="#1e88e5", alpha=0.24, label="Deshum."
+            )
+            b_vent = ax_rh.bar(
+                [h + 0.25 for h in x], vent_h, width=0.25,
+                color="#43a047", alpha=0.24, label="Ventil."
+            )
+
+            artists = [l_tin, l_tmass, l_tout, l_dew, l_tbh, l_surf, l_rh, b_heat, b_dehum, b_vent]
+            labels = [a.get_label() for a in artists]
+
+            # Leyenda debajo del eje X en 2 filas (5 columnas)
+            leg = ax.legend(
+                artists,
+                labels,
+                loc="upper center",
+                bbox_to_anchor=(0.5, -0.17),
+                ncol=5,
+                fontsize=7.5,
+                frameon=True,
+                handlelength=1.6,
+                columnspacing=0.9
+            )
+
+            # Mapa interactivo para conmutar visibilidad al pulsar cada elemento de la leyenda
+            legend_map = {}
+            for leg_handle, leg_text, orig_artist in zip(leg.legend_handles, leg.get_texts(), artists):
+                leg_handle.set_picker(6)
+                leg_text.set_picker(6)
+                leg_text.set_bbox(dict(boxstyle="round,pad=0.2", facecolor="#e8f5e9", edgecolor="none"))
+                legend_map[leg_handle] = (orig_artist, leg_handle, leg_text)
+                legend_map[leg_text] = (orig_artist, leg_handle, leg_text)
+
+            canvas = FigureCanvasTkAgg(fig, master=self.plot_frame)
+
+            def on_legend_pick(event):
+                item = legend_map.get(event.artist)
+                if not item:
+                    return
+                target, l_h, l_t = item
+                if hasattr(target, "get_visible"):
+                    vis = not target.get_visible()
+                    target.set_visible(vis)
+                else:
+                    # BarContainer
+                    vis = not target.patches[0].get_visible() if target.patches else True
+                    for p in target.patches:
+                        p.set_visible(vis)
+
+                l_h.set_alpha(1.0 if vis else 0.25)
+                l_t.set_alpha(1.0 if vis else 0.45)
+                l_t.set_bbox(
+                    dict(
+                        boxstyle="round,pad=0.2",
+                        facecolor="#e8f5e9" if vis else "#eeeeee",
+                        edgecolor="none"
+                    )
+                )
+                canvas.draw_idle()
+
+            fig.canvas.mpl_connect("pick_event", on_legend_pick)
+            canvas.draw()
+            canvas.get_tk_widget().pack(fill="both", expand=True)
+
+        except Exception as exc:
+            ttk.Label(
+                self.plot_frame,
+                text="Gráfico no disponible: %s" % exc
+            ).pack()
+
+    # -----------------------------------------------------------------------
+    # GUARDAR Y CARGAR CONFIGURACION
+    # -----------------------------------------------------------------------
+
+    def _save(self):
+        try:
+            # Guarda primero los cambios pendientes de la estancia.
+            if not self._commit_room_form():
+                return
+
+            # Recoge la configuración general.
+            self._collect_main_fields()
+
+            validate_config(self.cfg)
+
+            path = filedialog.asksaveasfilename(
+                defaultextension=".json",
+                filetypes=[
+                    ("Configuración JSON", "*.json")
+                ],
+                initialfile=CONFIG_FILE
+            )
+
+            if path:
+                save_config(
+                    self.cfg,
+                    path
+                )
+
+                messagebox.showinfo(
+                    "Configuración",
+                    "Configuración guardada correctamente."
+                )
+
+        except Exception as exc:
+            messagebox.showerror(
+                "Error",
+                str(exc)
+            )
+
+    def _load(self):
+        path = filedialog.askopenfilename(
+            filetypes=[
+                ("Configuración JSON", "*.json")
+            ]
+        )
+
+        if not path:
+            return
+
+        try:
+            self.cfg = load_config(path)
+
+            self._current_room_index = 0
+
+            # Normalización y valores predeterminados.
+            self._normalise_config()
+
+            validate_config(self.cfg)
+
+            # Actualiza los campos generales.
+            for key, var in self.general_vars.items():
+                val = self.cfg.get(key, "")
+                var.set("" if val is None else str(val))
+
+            for key, var in self.general_bool_vars.items():
+                var.set(
+                    bool(self.cfg.get(key, False))
+                )
+
+            # Sincroniza el perfil de masa térmica mostrado en pantalla.
+            self.general_thermal_profile_var.set(
+                self.cfg.get(
+                    "thermal_mass_profile",
+                    "Personalizado"
+                )
+            )
+
+            self.last_simulation = None
+            self.full_simulation = None
+            self._simulation_valid = False
+            self._simulation_cache_signature = None
+
+            # Limpia los resultados anteriores.
+            self.summary.delete(
+                "1.0",
+                "end"
+            )
+
+            self.summary.insert(
+                "end",
+                "Configuración cargada. Ejecuta una simulación.\n"
+            )
+
+            # Limpia las gráficas anteriores.
+            for child in self.plot_frame.winfo_children():
+                child.destroy()
+
+            # Actualiza todas las pestañas.
+            self._refresh_all()
+
+            self._load_room_form()
+
+            messagebox.showinfo(
+                "Configuración",
+                "Configuración cargada correctamente."
+            )
+
+        except Exception as exc:
+            messagebox.showerror(
+                "Error de carga",
+                str(exc)
+            )
+
+    # -----------------------------------------------------------------------
+    # EXPORTACION CSV
+    # -----------------------------------------------------------------------
+
+    def _export_csv(self):
+        if not self.last_simulation:
+            messagebox.showwarning(
+                "Exportar",
+                "Primero ejecuta una simulación."
+            )
+            return
+
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv",
+            filetypes=[
+                ("CSV", "*.csv")
+            ],
+            initialfile="resultados_vivienda.csv"
+        )
+
+        if not path:
+            return
+
+        try:
+            import csv
+
+            rows = self.last_simulation.get("results", [])
+
+            if not rows:
+                raise ValueError(
+                    "No hay resultados que exportar."
+                )
+
+            with open(
+                path,
+                "w",
+                newline="",
+                encoding="utf-8-sig"
+            ) as f:
+
+                writer = csv.DictWriter(
+                    f,
+                    fieldnames=list(rows[0].keys()),
+                    delimiter=";"
+                )
+
+                writer.writeheader()
+                writer.writerows(rows)
+
+            messagebox.showinfo(
+                "Exportar",
+                "Resultados exportados correctamente."
+            )
+
+        except Exception as exc:
+            messagebox.showerror(
+                "Exportación",
+                str(exc)
+            )
+
+    def _calibrate_from_csv(self):
+        path = filedialog.askopenfilename(
+            title="Seleccionar archivo CSV de mediciones reales",
+            filetypes=[("Archivos CSV", "*.csv"), ("Todos los archivos", "*.*")]
+        )
+        if not path:
+            return
+
+        try:
+            if not self._commit_room_form():
+                return
+            self._collect_main_fields()
+
+            obs = load_observations_csv(path)
+            if not obs:
+                raise ValueError("El archivo CSV no contiene registros válidos (hour, room, tin, rh).")
+
+            self.observations = obs
+
+            # 1. Ajuste global iterativo sobre la serie completa (AdaptiveCalibrator)
+            calibrator = AdaptiveCalibrator(self.cfg, learning_rate=0.05)
+            calibrated_cfg, report = calibrator.assimilate_and_update(obs, iterations=6)
+
+            # 2. Pasada con asimilación temporal hora a hora y actualización de interfaz
+            sim_res = simulate_with_assimilation(
+                calibrated_cfg,
+                observations=obs,
+                selected_room=None,
+                hours=24,
+                substep_minutes=5,
+                auto_calibrate=True
+            )
+
+            self.cfg = sim_res["calibrated_config"]
+            self.full_simulation = sim_res
+            self._simulation_valid = True
+            self._refresh_all()
+
+            choice = self.room_choice.get()
+            self.last_simulation = select_simulation_view(
+                self.full_simulation,
+                None if choice == "TODA LA VIVIENDA" else choice
+            )
+            self._show_results(self.last_simulation)
+            self._plot(self.last_simulation)
+
+            # Resumen de parámetros reajustados
+            lines = ["Calibración y asimilación completadas:\n"]
+            for r_name, metrics in report.items():
+                lines.append(
+                    f"• {r_name}: ACH={metrics['air_changes_h']} 1/h | "
+                    f"U_muro={metrics['wall_u']} W/m²K | "
+                    f"Buffer={metrics['hygroscopic_buffer_factor']} "
+                    f"(RMSE: {metrics['rmse_t_c']} °C, {metrics['rmse_w_g_kg']} g/kg)"
+                )
+
+            messagebox.showinfo("Gemelo Digital Calibrado", "\n".join(lines))
+
+        except Exception as exc:
+            messagebox.showerror("Error de calibración", str(exc))
+
+# ---------------------------------------------------------------------------
+# ARRANQUE DE LA APLICACION
+# ---------------------------------------------------------------------------
+
+def main():
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()
