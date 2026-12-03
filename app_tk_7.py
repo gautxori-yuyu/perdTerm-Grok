@@ -2688,7 +2688,9 @@ class App:
             except Exception:
                 pass
 
-            self._simulation_cache_signature = current_signature
+            self._simulation_cache_signature = self.simulation_signature(
+                self.cfg, hours=24, substep_minutes=5
+            )
             self._mark_simulation_clean()
 
         # Selecciona solamente la vista que se presenta.
@@ -3109,6 +3111,7 @@ class App:
 
             self.last_simulation = None
             self.full_simulation = None
+            self.observations = []
             self._simulation_valid = False
             self._simulation_cache_signature = None
 
@@ -3238,7 +3241,11 @@ class App:
 
             self.cfg = sim_res["calibrated_config"]
             self.full_simulation = sim_res
+            self._simulation_cache_signature = self.simulation_signature(
+                self.cfg, hours=24, substep_minutes=5
+            )
             self._simulation_valid = True
+            self._mark_simulation_clean()
             self._refresh_all()
 
             choice = self.room_choice.get()
