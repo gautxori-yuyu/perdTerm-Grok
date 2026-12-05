@@ -1,0 +1,535 @@
+--- a/engine_7.py
++++ b/engine_7.py
+@@ -2130,116 +2272,166 @@
+ # BALANCES DE MASA Y ENERGIA
+ # ---------------------------------------------------------------------------
+ 
+-def exchange_air_between_rooms(room_map, states, connections, pressure, dt_s):
++def exchange_air_between_rooms(room_map, states, connections, pressure, dt_s, config=None):
+     """
+-    Calcula los intercambios bidireccionales de aire entre estancias.
++    Integra simultáneamente los intercambios entre todas las estancias.
+ 
+-    Cada estancia es un volumen de control homogéneo.
+-      - Cada estancia tiene una temperatura y humedad homogéneas.
+-      - El intercambio es bidireccional: igual masa de aire seco
+-        entra y sale de cada estancia conectada.
+-      - La transferencia de humedad se calcula mediante la diferencia
+-        de humedad específica.
+-      - La transferencia energética se calcula mediante la diferencia
+-        de entalpía del aire húmedo.
+-
+-    Se conservan:
+-      - El balance de masa de aire seco.
+-      - El balance de humedad específica.
+-      - El transporte de energía sensible.
+-
+-    Todas las transferencias se calculan utilizando los estados
+-    iniciales del subpaso y se acumulan antes de actualizar las
+-    estancias. De este modo, el resultado no depende del orden
+-    en que estén definidas las conexiones.
+-
+-    Se limita el intercambio acumulado de cada estancia al 45 %
+-    de su masa de aire seco durante un subpaso, para evitar
+-    inestabilidades numéricas.
+-
+-    La energía intercambiada se incorpora a la capacidad térmica
+-    efectiva de cada estancia, que representa conjuntamente
+-    el aire y la masa térmica equivalente del recinto.
+-
+-    Resuelve analíticamente (solución exponencial exacta de dos zonas)
+-    el intercambio de masa de vapor, calor sensible por aire y conducción
+-    a través de tabiques interiores, sin necesidad de topes artificiales.
++    Todos los caudales y diferencias se calculan sobre una fotografía única
++    del estado al inicio del subpaso. Las variaciones de humedad y energía se
++    acumulan y se aplican una sola vez; el resultado no depende del orden de
++    las conexiones en el JSON.
++
++    Se limita el intercambio acumulado de cada estancia al 45 % de su masa
++    de aire seco/capacidad efectiva durante el subpaso para mantener estable
++    la integración explícita de una red de varias estancias.
+     """
+-
+     dt_s = max(0.0, float(dt_s))
+     if dt_s <= 0.0 or not states or not connections:
+         return
+ 
++    # Fotografía inmutable de los estados que participan en este subpaso.
++    snapshot = {}
++    for name, state in states.items():
++        snapshot[name] = {
++            "temperature": float(state["temperature"]),
++            "w": max(0.0, float(state["w"])),
++            "dry_air_kg": max(0.01, float(state["dry_air_kg"])),
++            "volume": max(0.1, float(state["volume"])),
++            "air_capacity": max(100.0, float(state["air_capacity"])),
++            "_window_airflow": max(0.0, float(state.get("_window_airflow", 0.0))),
++            # Caudal total realmente aplicado al exterior (base + ventana + auto).
++            # La conexión debe leer esta magnitud, no solo el caudal de ventana.
++            "_external_ventilation_m3_h": max(
++                0.0, float(state.get("_external_ventilation_m3_h", state.get("_window_airflow", 0.0)))
++            )
++        }
++
++    edges = []
++    total_mdot = {name: 0.0 for name in states}
++    total_partition_ua = {name: 0.0 for name in states}
++
++    # Calcular todos los flujos sin modificar ningún estado.
+     for conn in connections:
+         a_name = conn.get("room_a")
+         b_name = conn.get("room_b")
+-        if a_name not in states or b_name not in states or a_name == b_name:
++        if (a_name not in snapshot or b_name not in snapshot
++                or a_name == b_name):
+             continue
+ 
+-        st_a = states[a_name]
+-        st_b = states[b_name]
++        a = snapshot[a_name]
++        b = snapshot[b_name]
+         r_a = room_map[a_name]
+         r_b = room_map[b_name]
+ 
+         q_m3_h = connection_exchange_m3_h(
+-            conn, st_a, st_b, r_a, r_b, pressure
++            conn, a, b, r_a, r_b, pressure
+         )
+-
+-        # 1. Intercambio convectivo de aire (solución analítica exacta 2 zonas)
++        m_dot = 0.0
+         if q_m3_h > 0.0:
+             q_m3_s = q_m3_h / 3600.0
+-            rho_dry_a = st_a["dry_air_kg"] / max(0.1, float(st_a["volume"]))
+-            rho_dry_b = st_b["dry_air_kg"] / max(0.1, float(st_b["volume"]))
+-            m_dot = q_m3_s * 0.5 * (rho_dry_a + rho_dry_b)  # kg aire seco / s
+-
+-            m_a = max(0.01, float(st_a["dry_air_kg"]))
+-            m_b = max(0.01, float(st_b["dry_air_kg"]))
+-
+-            # Humedad específica (con amortiguamiento higroscópico de cada estancia)
+-            buf_a = max(1.0, float(r_a.get("hygroscopic_buffer_factor") or 1.0))
+-            buf_b = max(1.0, float(r_b.get("hygroscopic_buffer_factor") or 1.0))
+-            meff_a = m_a * buf_a
+-            meff_b = m_b * buf_b
+-
+-            k_wa = m_dot / meff_a
+-            k_wb = m_dot / meff_b
+-            w_eq = (meff_a * st_a["w"] + meff_b * st_b["w"]) / (meff_a + meff_b)
+-            decay_w = math.exp(-(k_wa + k_wb) * dt_s)
+-
+-            st_a["w"] = max(0.0, w_eq + (st_a["w"] - w_eq) * decay_w)
+-            st_b["w"] = max(0.0, w_eq + (st_b["w"] - w_eq) * decay_w)
+-
+-            # Temperatura del nodo de aire (solución exacta 2 zonas)
+-            w_mean = 0.5 * (st_a["w"] + st_b["w"])
+-            cp_moist = Psychrometrics.CP_AIR + Psychrometrics.CP_VAPOUR * w_mean
+-            c_dot = m_dot * cp_moist
+-
+-            ca = max(100.0, float(st_a["air_capacity"]))
+-            cb = max(100.0, float(st_b["air_capacity"]))
+-
+-            k_ta = c_dot / ca
+-            k_tb = c_dot / cb
+-            t_eq = (ca * st_a["temperature"] + cb * st_b["temperature"]) / (ca + cb)
+-            decay_t = math.exp(-(k_ta + k_tb) * dt_s)
++            rho_dry_a = a["dry_air_kg"] / a["volume"]
++            rho_dry_b = b["dry_air_kg"] / b["volume"]
++            m_dot = q_m3_s * 0.5 * (rho_dry_a + rho_dry_b)
++            total_mdot[a_name] += m_dot
++            total_mdot[b_name] += m_dot
+ 
+-            st_a["temperature"] = t_eq + (st_a["temperature"] - t_eq) * decay_t
+-            st_b["temperature"] = t_eq + (st_b["temperature"] - t_eq) * decay_t
+-
+-        # 2. Conducción térmica a través del tabique interior compartido (opcional)
+         ua_part = max(0.0, float(conn.get("partition_ua_w_k", 0.0)))
+-        if ua_part > 0.0:
+-            ca = max(100.0, float(st_a["air_capacity"]))
+-            cb = max(100.0, float(st_b["air_capacity"]))
+-            k_pa = ua_part / ca
+-            k_pb = ua_part / cb
+-            t_eq_p = (ca * st_a["temperature"] + cb * st_b["temperature"]) / (ca + cb)
+-            decay_p = math.exp(-(k_pa + k_pb) * dt_s)
++        total_partition_ua[a_name] += ua_part
++        total_partition_ua[b_name] += ua_part
+ 
+-            st_a["temperature"] = t_eq_p + (st_a["temperature"] - t_eq_p) * decay_p
+-            st_b["temperature"] = t_eq_p + (st_b["temperature"] - t_eq_p) * decay_p
++        if m_dot > 0.0 or ua_part > 0.0:
++            edges.append((a_name, b_name, m_dot, ua_part))
+ 
+-        update_room_thermal_properties(r_a, st_a, pressure)
+-        update_room_thermal_properties(r_b, st_b, pressure)
++    if not edges:
++        return
++
++    # Factores comunes por arista. Mantienen conservativos los intercambios
++    # entre dos estancias y limitan la suma de todas las conexiones de cada nodo.
++    flow_scale = {}
++    conduction_scale = {}
++    for name, st in snapshot.items():
++        if total_mdot[name] > 0.0:
++            flow_scale[name] = min(
++                1.0,
++                0.45 * st["dry_air_kg"] / (total_mdot[name] * dt_s)
++            )
++        else:
++            flow_scale[name] = 1.0
++
++        if total_partition_ua[name] > 0.0:
++            conduction_scale[name] = min(
++                1.0,
++                0.45 * st["air_capacity"] /
++                (total_partition_ua[name] * dt_s)
++            )
++        else:
++            conduction_scale[name] = 1.0
++
++    delta_w = {name: 0.0 for name in states}
++    delta_t = {name: 0.0 for name in states}
++
++    for a_name, b_name, m_dot, ua_part in edges:
++        a = snapshot[a_name]
++        b = snapshot[b_name]
++
++        # Intercambio de vapor. La capacidad efectiva incluye el buffer
++        # higroscópico: el agua transferida sale de un nodo y entra en el otro.
++        if m_dot > 0.0:
++            scale = min(flow_scale[a_name], flow_scale[b_name])
++            m_dot_eff = m_dot * scale
++            buffer_a = max(1.0, float(room_map[a_name].get_param(
++                config or {}, "hygroscopic_buffer_factor",
++                (config or {}).get("hygroscopic_buffer_factor", 2.5)
++            )))
++            buffer_b = max(1.0, float(room_map[b_name].get_param(
++                config or {}, "hygroscopic_buffer_factor",
++                (config or {}).get("hygroscopic_buffer_factor", 2.5)
++            )))
++            moisture_capacity_a = a["dry_air_kg"] * buffer_a
++            moisture_capacity_b = b["dry_air_kg"] * buffer_b
++
++            transferred_water_kg = (
++                m_dot_eff * dt_s * (b["w"] - a["w"])
++            )
++            delta_w[a_name] += transferred_water_kg / moisture_capacity_a
++            delta_w[b_name] -= transferred_water_kg / moisture_capacity_b
++
++            # Transporte de calor sensible asociado al aire intercambiado.
++            w_mean = 0.5 * (a["w"] + b["w"])
++            cp_moist = (
++                Psychrometrics.CP_AIR
++                + Psychrometrics.CP_VAPOUR * w_mean
++            )
++            sensible_energy_j = (
++                m_dot_eff * cp_moist * dt_s
++                * (b["temperature"] - a["temperature"])
++            )
++            delta_t[a_name] += sensible_energy_j / a["air_capacity"]
++            delta_t[b_name] -= sensible_energy_j / b["air_capacity"]
++
++        # Conducción entre tabiques: también se acumula sobre la fotografía.
++        if ua_part > 0.0:
++            scale = min(
++                conduction_scale[a_name],
++                conduction_scale[b_name]
++            )
++            energy_j = (
++                ua_part * scale * dt_s
++                * (b["temperature"] - a["temperature"])
++            )
++            delta_t[a_name] += energy_j / a["air_capacity"]
++            delta_t[b_name] -= energy_j / b["air_capacity"]
++
++    # Aplicación simultánea: ninguna conexión ve el resultado de otra.
++    for name, state in states.items():
++        state["w"] = max(0.0, snapshot[name]["w"] + delta_w[name])
++        state["temperature"] = (
++            snapshot[name]["temperature"] + delta_t[name]
++        )
++
++    # Actualizar masas de aire y capacidades una sola vez por estancia.
++    for name, state in states.items():
++        update_room_thermal_properties(room_map[name], state, pressure)
+ 
+ def apply_condensation(state, psych, pressure):
+     """Condensación del exceso sobre saturación. Devuelve la masa condensada."""
+@@ -2992,12 +3214,17 @@
+             "No hay estancias configuradas."
+         )
+ 
+-    config["pressure_pa"] = resolve_pressure_pa(config)
+-    pressure = float(config["pressure_pa"])
+-    
+-    weather_rows = config.get("weather", [])
++    pressure = resolve_pressure_pa(config)
++
++    # La alineación se realiza sobre una copia privada. No se debe modificar
++    # config["weather"], porque el usuario puede volver a simular con el mismo
++    # perfil y obtendría una segunda interpolación distinta.
++    raw_weather_rows = config.get("weather", [])
++    weather_rows = align_weather_midpoint(
++        copy.deepcopy(raw_weather_rows)
++    )
+ 
+-    if len(weather_rows) < min(int(hours), 24):
++    if len(weather_rows) < min(hours, 24):
+         raise ValueError(
+             "El perfil meteorológico no contiene suficientes horas."
+         )
+@@ -4157,13 +4438,152 @@
+             room["window_airflow_m3_h"] = float(r_obs["window_airflow_m3_h"])
+ 
+         if r_obs.get("people") is not None:
+-            room["people"] = int(round(r_obs["people"]))
+-            # Fuerza ocupación activa durante esa hora observada
+-            step_cfg["occupancy_start"] = 0
+-            step_cfg["occupancy_end"] = 23
++            # Override temporal y exclusivo de esta estancia.
++            room["_people_override"] = max(0, int(round(r_obs["people"])))
+ 
+     return step_cfg
+ 
++
++def build_result_from_room_records(config, hourly_records, states, hours,
++                                   psych, pressure):
++    """Agrega los resultados asimilados de las estancias sin simular de nuevo."""
++    room_order = list(hourly_records.keys())
++    room_summary = {}
++
++    total_volume = sum(float(states[name]["volume"]) for name in room_order)
++    total_capacity = sum(float(states[name]["capacity"]) for name in room_order)
++
++    for name in room_order:
++        rows = hourly_records[name]
++        if not rows:
++            continue
++        last = rows[-1]
++        room_summary[name] = {
++            "tin": last["tin"],
++            "mass_temperature": last.get("mass_temperature", last["tin"]),
++            "rh": last["rh"],
++            "w_g_kg": last["w_g_kg"],
++            "wet_bulb_c": last.get("wet_bulb_c", last["tin"]),
++            "condensate_kg": sum(r.get("condensate_kg", 0.0) for r in rows),
++            "glass_condensate_kg": sum(r.get("glass_condensate_kg", 0.0) for r in rows),
++            "volume": float(states[name]["volume"]),
++            "capacity": float(states[name]["capacity"]),
++            "ua": sum(r.get("ua", 0.0) for r in rows) / len(rows)
++        }
++
++    global_results = []
++    for index in range(int(hours)):
++        room_rows = [hourly_records[name][index] for name in room_order
++                     if index < len(hourly_records[name])]
++        if not room_rows:
++            continue
++
++        masses = [max(0.01, float(r.get("dry_air_kg", 0.0)))
++                  for r in room_rows]
++        total_dry_mass = sum(masses)
++
++        def weighted(key, fallback="tin"):
++            return sum(
++                float(row.get(key, row.get(fallback, 0.0))) * mass
++                for row, mass in zip(room_rows, masses)
++            ) / max(0.01, total_dry_mass)
++
++        total_mass_capacity = sum(
++            max(0.001, float(r.get("mass_capacity_mj_k", 0.0)))
++            for r in room_rows
++        )
++        mean_mass_t = sum(
++            float(r.get("mass_temperature", r["tin"]))
++            * max(0.001, float(r.get("mass_capacity_mj_k", 0.0)))
++            for r in room_rows
++        ) / total_mass_capacity
++        mean_mass_t_avg = sum(
++            float(r.get("mass_temperature_avg", r.get("tin_avg", r["tin"])))
++            * max(0.001, float(r.get("mass_capacity_mj_k", 0.0)))
++            for r in room_rows
++        ) / total_mass_capacity
++
++        mean_t = weighted("tin")
++        mean_w = weighted("w_g_kg") / 1000.0
++        mean_t_avg = weighted("tin_avg")
++        mean_w_avg = weighted("w_g_kg_avg") / 1000.0
++        mean_surface = weighted("surface")
++        mean_rh = psych.relative_humidity(mean_t, mean_w, pressure)
++        mean_rh_avg = psych.relative_humidity(mean_t_avg, mean_w_avg, pressure)
++        mean_dew = psych.dew_point(mean_t, mean_w, pressure)
++        mean_dew_avg = psych.dew_point(mean_t_avg, mean_w_avg, pressure)
++        mean_wet_bulb = psych.wet_bulb_temperature_c(
++            mean_t_avg, mean_w_avg, pressure
++        )
++
++        def sum_key(key):
++            return sum(float(row.get(key, 0.0)) for row in room_rows)
++
++        diag_rows = [r for r in room_rows if r.get("tin_meas") is not None]
++        diag_mass = [max(0.01, float(r.get("dry_air_kg", 0.0))) for r in diag_rows]
++        diag_mass_total = sum(diag_mass)
++
++        def weighted_diag(key):
++            if not diag_rows:
++                return None
++            return sum(float(row[key]) * mass for row, mass in zip(diag_rows, diag_mass)) / max(0.01, diag_mass_total)
++
++        global_results.append({
++            "hour": index,
++            "weather_hour": room_rows[0].get("weather_hour"),
++            "time": room_rows[0].get("time"),
++            "tin": mean_t,
++            "rh": mean_rh,
++            "w_g_kg": mean_w * 1000.0,
++            "tin_avg": mean_t_avg,
++            "rh_avg": mean_rh_avg,
++            "w_g_kg_avg": mean_w_avg * 1000.0,
++            "wet_bulb_c": mean_wet_bulb,
++            "hygrothermal_index_c": mean_wet_bulb,
++            "dew": mean_dew_avg,
++            "dew_avg": mean_dew_avg,
++            "dew_final": mean_dew,
++            "surface": mean_surface,
++            "condensation": any(r.get("condensation", False) for r in room_rows),
++            "tout": room_rows[0]["tout"],
++            "rhout": room_rows[0]["rhout"],
++            "solar": room_rows[0]["solar"],
++            "solar_w": sum_key("solar_w"),
++            "ua": sum_key("ua"),
++            "condensate_kg": sum_key("condensate_kg"),
++            "dehum_kg": sum_key("dehum_kg"),
++            "dehum_kwh": sum_key("dehum_kwh"),
++            "heater_kwh": sum_key("heater_kwh"),
++            "heater_kwh_th": sum_key("heater_kwh_th"),
++            "heater_butane_kg": sum_key("heater_butane_kg"),
++            "ventilation_m3": sum_key("ventilation_m3"),
++            "vent_min": sum_key("vent_min"),
++            "dehum_min": sum_key("dehum_min"),
++            "heat_min": sum_key("heat_min"),
++            "mass_temperature": mean_mass_t,
++            "mass_temperature_avg": mean_mass_t_avg,
++            "assimilation_time_hour": index if diag_rows else None,
++            "tin_pred": weighted_diag("tin_pred"),
++            "tin_meas": weighted_diag("tin_meas"),
++            "rh_pred": weighted_diag("rh_pred"),
++            "rh_meas": weighted_diag("rh_meas"),
++            "glass_condensate_kg": sum_key("glass_condensate_kg")
++        })
++
++    total_ua = sum(data["ua"] for data in room_summary.values())
++    return {
++        "room": "TODA LA VIVIENDA",
++        "results": global_results,
++        "global_results": global_results,
++        "rooms": hourly_records,
++        "room_results": room_summary,
++        "room_order": room_order,
++        "ua": total_ua,
++        "volume": total_volume,
++        "capacity": total_capacity
++    }
++
++
+ def simulate_with_assimilation(config, observations=None, selected_room=None,
+                                hours=24, substep_minutes=5, auto_calibrate=True):
+     """
+@@ -4184,10 +4604,9 @@
+         )
+ 
+     working_cfg = copy.deepcopy(config)
+-    validate_config(working_cfg)
++    validate_config(working_cfg, hours=hours)
+ 
+     working_cfg["pressure_pa"] = resolve_pressure_pa(working_cfg)
+-    working_cfg["weather"] = align_weather_midpoint(working_cfg["weather"])
+ 
+     psych = Psychrometrics()
+     pressure = float(working_cfg["pressure_pa"])
+@@ -4296,16 +4749,45 @@
+                 hour_data[name]["ua"] += sub_info["ua"] / substeps
+                 hour_data[name]["solar_w"] += sub_info["solar_w"] / substeps
+                 hour_data[name]["people"] = sub_info["people"]
+-                hour_data[name]["temperature_sum"] += states[name]["temperature"]
+-                hour_data[name]["mass_temperature_sum"] += states[name].get(
+-                    "mass_temperature", states[name]["temperature"]
++                hour_data[name]["temperature_sum"] += sub_info.get(
++                    "t_air_substep_mean", states[name]["temperature"]
++                )
++                hour_data[name]["mass_temperature_sum"] += sub_info.get(
++                    "t_mass_substep_mean", states[name].get("mass_temperature", states[name]["temperature"])
++                )
++                hour_data[name]["humidity_ratio_sum"] += sub_info.get(
++                    "w_substep_mean", states[name]["w"]
+                 )
+-                hour_data[name]["humidity_ratio_sum"] += states[name]["w"]
+                 hour_data[name]["samples"] += 1
+ 
++        # Registrar el estado correspondiente al final de la hora h ANTES
++        # de asimilar la observación de h+1. De lo contrario se etiqueta como
++        # hora h una medición que pertenece a la hora siguiente.
++        for name, r_def in step_rooms.items():
++            result_row = room_hour_result(
++                r_def,
++                states[name],
++                step_cfg,
++                psych,
++                weather,
++                h,
++                hour_data[name]
++            )
++            # Los campos *_pred y *_meas describen la frontera al inicio
++            # de esta hora; tin/rh/tin_avg/rh_avg describen su evolución.
++            diagnostic = assimilation_diagnostics.get((h, name), {})
++            result_row.update({
++                "assimilation_time_hour": diagnostic.get("assimilation_time_hour"),
++                "tin_pred": diagnostic.get("tin_pred"),
++                "tin_meas": diagnostic.get("tin_meas"),
++                "rh_pred": diagnostic.get("rh_pred"),
++                "rh_meas": diagnostic.get("rh_meas")
++            })
++            hourly_records[name].append(result_row)
++
+         # Asimilación y reajuste al final de la hora si existe medición en h + 1
+         next_obs_list = obs_by_hour.get(h + 1, [])
+-        if auto_calibrate and next_obs_list:
++        if next_obs_list:
+             for obs in next_obs_list:
+                 r_name = obs["room"]
+                 if r_name not in states:
+@@ -4391,29 +4882,13 @@
+                 st["w"] = w_meas
+                 update_room_thermal_properties(real_room, st, pressure)
+ 
+-        # Guardar resultados horarios de la estancia
+-        for name, r_def in step_rooms.items():
+-            hourly_records[name].append(
+-                room_hour_result(
+-                    r_def,
+-                    states[name],
+-                    step_cfg,
+-                    psych,
+-                    weather,
+-                    h,
+-                    hour_data[name]
+-                )
+-            )
+-
+-    # Construir estructura de salida compatible con toda la aplicación
+-    base_view = simulate(
+-        working_cfg,
+-        selected_room=None,
+-        hours=hours,
+-        substep_minutes=substep_minutes
++    # Agregar directamente la trayectoria asimilada. No ejecutar una segunda
++    # simulación independiente, que produciría resultados globales distintos
++    # de los registros por estancia.
++    base_view = build_result_from_room_records(
++        working_cfg, hourly_records, states, hours, psych, pressure
+     )
+-    base_view["rooms"] = hourly_records
+     base_view["calibrated_config"] = working_cfg
+     base_view["calibration_log"] = calibration_log
+     return select_simulation_view(base_view, selected_room)
+ 
+ 

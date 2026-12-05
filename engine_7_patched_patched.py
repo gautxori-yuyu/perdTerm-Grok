@@ -1,0 +1,4658 @@
+# -*- coding: utf-8 -*-
+"""
+SIMULADOR HIGROTERMICO SIMPLIFICADO DE VIVIENDA
+Compatible con Python 3.8.
+CoolProp HumidAirProp se utiliza si está instalado; existe alternativa psicrométrica.
+
+Modelo:
+- Un nodo térmico y uno de humedad por estancia.
+- Al simular la vivienda completa, cada estancia conserva su propio nodo térmico y de humedad.
+ Las estancias intercambian energía y humedad a través de las conexiones configuradas..
+- Paso temporal configurable (por defecto 1 hora).
+- Transmisión, ventilación, ganancias internas/solares, calefacción,
+  deshumidificación y riesgo de condensación superficial.
+
+IMPORTANTE:
+Los valores geométricos iniciales son ejemplos heredados/adaptados, no una
+caracterización validada de una vivienda real. Deben revisarse antes de usar
+los resultados para tomar decisiones constructivas o energéticas.
+"""
+
+import os
+import json
+import math
+import copy
+import calendar
+import hashlib
+from datetime import date, datetime, time, timedelta, timezone
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+CONFIG_FILE = "vivienda_config.json"
+
+DEFAULT_WEATHER = [
+    # Hora, temperatura exterior (°C), humedad relativa exterior (%), radiación (W/m²), velocidad viento, dirección viento
+    [0, 8.2, 88, 0, 2.5, 270], [1, 7.3, 93, 0, 2.5, 270], [2, 6.6, 99, 0, 2.5, 270],
+    [3, 6.2, 100, 0, 2.5, 270], [4, 6.0, 100, 0, 2.5, 270], [5, 6.2, 100, 0, 2.5, 270],
+    [6, 6.6, 100, 0, 2.5, 270], [7, 7.3, 100, 0, 2.5, 270], [8, 8.2, 100, 10, 2.5, 270],
+    [9, 9.3, 100, 40, 2.5, 270], [10, 10.5, 98, 100, 2.5, 270], [11, 11.7, 95, 180, 2.5, 270],
+    [12, 12.7, 93, 250, 2.5, 270], [13, 13.7, 74, 350, 2.5, 270], [14, 14.4, 67, 450, 2.5, 270],
+    [15, 14.8, 62, 500, 2.5, 270], [16, 15.0, 57, 450, 2.5, 270], [17, 14.8, 74, 250, 2.5, 270],
+    [18, 14.4, 68, 100, 2.5, 270], [19, 13.7, 74, 20, 2.5, 270], [20, 12.8, 70, 0, 2.5, 270],
+    [21, 11.7, 68, 0, 2.5, 270], [22, 10.5, 69, 0, 2.5, 270], [23, 9.3, 72, 0, 2.5, 270]
+]
+DEFAULT_CONFIG = {
+    "pressure_pa": 101325.0,
+    "target_temperature": 20.0,
+    "target_rh": 60.0,
+    "initial_temperature": 18.0,
+    "initial_rh": 85.0,
+    "people": 1,
+    "occupancy_start": 8,
+    "occupancy_end": 23,
+    "moisture_per_person_g_h": 55.0,
+    "sensible_gain_per_person_w": 70.0,
+    "internal_gain_w": 0.0,
+    "thermal_mass_j_m2k": 100000.0,
+    "air_changes_h": 0.35,
+    "ventilation_max_ach": 2.0,
+    "ventilation_control": True,
+    "dehumidifier_l_day": 12.0,
+    "dehumidifier_power_kw": 0.22,
+    "dehumidifier_heat_factor": 1.0,
+    "heater_kw": 3.8,
+    "heating_type": "butane",  # butane / electric / heat_pump
+    "heat_pump_cop": 3.0,
+    # "combustion_moisture_g_kwh": 75.0, # esta infravalorado...
+    "combustion_moisture_g_kwh": 121.1,
+    "exterior_absorptance": 0.55,
+    "ground_temperature": 14.0,
+    # Parámetros del modelo extendido (2N + Buffering + Condensación en vidrios)
+    "hygroscopic_buffer_factor": 2.5,      # Multiplicador de capacidad higroscópica (1.0 = solo aire, 2.5 = típico amueblado/yeso)
+    "internal_coupling_w_m2k": 8.0,        # Coeficiente convectivo-radiativo aire <-> masa térmica (W/m²K)
+    "solar_mass_fraction": 0.60,           # Fracción de ganancia solar que absorbe directamente la masa (suelo/muros)
+    "surface_latent_mass_fraction": 0.65,  # Fracción del calor de condensación superficial que recibe la masa
+    "solar_factor": 0.55,
+    "solar_enabled": True,
+    "weather": DEFAULT_WEATHER,
+    "connections": [
+        {
+            "room_a": "SALON",
+            "room_b": "COCINA",
+            "type": "open",
+            "ventilation_transfer_factor": 0.5
+        },
+        {
+            "room_a": "COCINA",
+            "room_b": "PASILLO",
+            "type": "ajar",
+            "ventilation_transfer_factor": 0.3
+        }
+    ],
+    "rooms": [
+        {
+            "name": "SALON", "height": 2.6, "floor_area": 40.0,
+            "window_area": 7.5, "window_u": 2.4,
+            "wall_area": 35.0, "wall_u": 1.1,
+            "roof_area": 0.0, "roof_u": 0.85,
+            "floor_exposed_area": 0.0, "floor_u": 1.6,
+            "floor_against_ground": True,
+            "air_changes_h": 0.35, "thermal_mass_j_m2k": 100000.0,
+            "people": 1,
+            "internal_gain_w": 0.0,
+            "dehumidifier_enabled": False,
+            "dehumidifier_l_day": 12.0,
+            "dehumidifier_power_kw": 0.22,
+            "heater_enabled": True,
+            "heater_kw": 3.8,
+            "heating_type": "butane",
+            "butane_flued": False,
+            "windows_open": False,
+            "window_open_ratio": 0.5,
+            "window_open_height": 1.2,
+            "window_ventilation_mode": "single_sided",
+            "window_opening_area_m2": 0.0,
+            "window_airflow_m3_h": None,
+            "wind_factor": 0.60,
+            "window_discharge_coefficient": 0.60,
+            "hygroscopic_buffer_factor": 2.5,
+            "internal_coupling_w_m2k": 7.8,
+            "solar_mass_fraction": 0.60
+        },
+        {
+            "name": "COCINA", "height": 2.6, "floor_area": 20.0,
+            "window_area": 5.0, "window_u": 2.4,
+            "wall_area": 22.0, "wall_u": 1.1,
+            "roof_area": 0.0, "roof_u": 0.85,
+            "floor_exposed_area": 0.0, "floor_u": 1.6,
+            "floor_against_ground": True,
+            "air_changes_h": 0.50, "thermal_mass_j_m2k": 100000.0,
+            "people": 0,
+            "internal_gain_w": 0.0,
+            "dehumidifier_enabled": True,
+            "dehumidifier_l_day": 12.0,
+            "dehumidifier_power_kw": 0.22,
+            "heater_enabled": False,
+            "heater_kw": 3.8,
+            "heating_type": "butane",
+            "butane_flued": False,
+            "windows_open": False,
+            "window_open_ratio": 0.5,
+            "window_open_height": 1.2,
+            "window_ventilation_mode": "single_sided",
+            "window_opening_area_m2": 0.0,
+            "window_airflow_m3_h": None,
+            "wind_factor": 0.60,
+            "window_discharge_coefficient": 0.60,
+            "hygroscopic_buffer_factor": 1.3,
+            "internal_coupling_w_m2k": 8.5,
+            "solar_mass_fraction": 0.65
+        },
+        {
+            "name": "PASILLO", "height": 2.5, "floor_area": 15.0,
+            "window_area": 0.0, "window_u": 2.4,
+            "wall_area": 18.0, "wall_u": 1.1,
+            "roof_area": 0.0, "roof_u": 0.85,
+            "floor_exposed_area": 0.0, "floor_u": 1.6,
+            "floor_against_ground": True,
+            "air_changes_h": 0.35, "thermal_mass_j_m2k": 100000.0,
+            "people": 0,
+            "internal_gain_w": 0.0,
+            "dehumidifier_enabled": False,
+            "dehumidifier_l_day": 12.0,
+            "dehumidifier_power_kw": 0.22,
+            "heater_enabled": False,
+            "heater_kw": 3.8,
+            "heating_type": "butane",
+            "butane_flued": False,
+            "windows_open": False,
+            "window_open_ratio": 0.5,
+            "window_open_height": 1.2,
+            "window_ventilation_mode": "single_sided",
+            "window_opening_area_m2": 0.0,
+            "window_airflow_m3_h": None,
+            "wind_factor": 0.60,
+            "window_discharge_coefficient": 0.60,
+            "hygroscopic_buffer_factor": 2.0,
+            "internal_coupling_w_m2k": 8.0,
+            "solar_mass_fraction": 0.50
+        }
+    ],
+    "latitude_deg": 42.5,
+    "longitude_deg": -8.0,
+    "altitude_m": None,
+    "solar_date": date.today().isoformat(),
+    "solar_utc_offset_hours": None,
+    "solar_glazing_area_factor": 0.90,
+    "solar_ground_reflectance": 0.20,
+    "solar_shading_factor": 1.0,
+    "solar_hour_reference": "interval_end",
+
+    # Metadatos del perfil meteorológico descargado.
+    "weather_times": [],
+    "weather_timezone": None,
+    "weather_utc_offset_seconds": None,
+    "weather_source": "manual"
+}
+
+# CONEXIONES ENTRE ESTANCIAS
+DOOR_DEFAULTS = {
+    "open": {
+        "width_m": 0.82,
+        "height_m": 2.03,
+        "opening_factor": 1.0,
+        "discharge_coefficient": 0.62
+    },
+    "ajar": {
+        "width_m": 0.82,
+        "height_m": 2.03,
+        "opening_factor": 0.12,
+        "discharge_coefficient": 0.62
+    },
+    "closed_gap": {
+        "width_m": 0.82,
+        "height_m": 2.03,
+        "opening_factor": 0.015,
+        "discharge_coefficient": 0.62
+    },
+    "custom": {
+        "width_m": 0.82,
+        "height_m": 2.03,
+        "opening_factor": 1.0,
+        "discharge_coefficient": 0.62
+    }
+}
+
+SOLAR_ORIENTATIONS = {
+    "N": 0.0,
+    "NE": 45.0,
+    "E": 90.0,
+    "SE": 135.0,
+    "S": 180.0,
+    "SO": 225.0,
+    "O": 270.0,
+    "NO": 315.0,
+
+    # Alias por compatibilidad.
+    "NW": 315.0,
+    "W": 270.0,
+    "SW": 225.0
+}
+
+GRAVITY = 9.80665
+
+# ---------------------------------------------------------------------------
+# PSICROMETRIA
+# ---------------------------------------------------------------------------
+
+class Psychrometrics:
+    """Funciones psicrométricas. SI: Pa, kg/kg de aire seco, °C y kJ/kg."""
+    P_ATM = 101325.0
+    RHO_AIR = 1.20
+    CP_AIR = 1006.0
+    CP_VAPOUR = 1860.0
+    MOLECULAR_RATIO = 0.621945
+    H_FG = 2450000.0 # no se usa, sustituido por latent_heat_vaporization_j_kg
+    r_dry = 287.055
+    r_vapour = 461.495
+    SECONDS_PER_HOUR = 3600.0
+    # W por cada m³/h de ventilación y cada K. Igual a rho·cp/3600.
+    VENT_HEAT_W_PER_M3H_K = RHO_AIR * CP_AIR / SECONDS_PER_HOUR
+
+
+    def __init__(self):
+        self.coolprop = False
+        try:
+            from CoolProp.HumidAirProp import HAPropsSI
+            self._ha = HAPropsSI
+            self.coolprop = True
+        except Exception:
+            self._ha = None
+
+    @staticmethod
+    def saturation_pressure_pa(t_c):
+        # Buck simplificada, válida para el rango habitual de edificios.
+        return 611.21 * math.exp((18.678 - t_c / 234.5) *
+                                 (t_c / (257.14 + t_c)))
+
+    def humidity_ratio(self, t_c, rh, pressure=P_ATM):
+        rh = max(0.0, min(100.0, float(rh))) / 100.0
+        if self.coolprop:
+            try:
+                return float(self._ha("W", "T", t_c + 273.15,
+                                      "P", pressure, "R", rh))
+            except Exception:
+                pass
+        pws = self.saturation_pressure_pa(t_c)
+        pv = min(rh * pws, pressure * 0.99)
+        return Psychrometrics.MOLECULAR_RATIO * pv / (pressure - pv)
+
+    def relative_humidity(self, t_c, w, pressure=P_ATM):
+        w = max(0.0, float(w))
+        if self.coolprop:
+            try:
+                return max(0.0, min(100.0, 100.0 * float(
+                    self._ha("R", "T", t_c + 273.15, "P", pressure, "W", w))))
+            except Exception:
+                pass
+        pv = pressure * w / (Psychrometrics.MOLECULAR_RATIO + w)
+        return max(0.0, min(100.0, 100.0 * pv /
+                            self.saturation_pressure_pa(t_c)))
+
+    def dew_point(self, t_c, w, pressure=P_ATM):
+        if w <= 0:
+            return -80.0
+        if self.coolprop:
+            try:
+                rh = self.relative_humidity(t_c, w, pressure) / 100.0
+                return float(self._ha("D", "T", t_c + 273.15,
+                                      "P", pressure, "R", rh)) - 273.15
+            except Exception:
+                pass
+        pv = pressure * w / (Psychrometrics.MOLECULAR_RATIO + w)
+        # Inversión numérica robusta de la presión de saturación.
+        lo, hi = -80.0, 80.0
+        for _ in range(60):
+            mid = (lo + hi) / 2.0
+            if self.saturation_pressure_pa(mid) < pv:
+                lo = mid
+            else:
+                hi = mid
+        return (lo + hi) / 2.0
+
+    def enthalpy_kj_kg(self, t_c, w):
+        return 1.006 * t_c + w * (2501.0 + 1.86 * t_c)
+
+    @staticmethod
+    def air_density(temperature, humidity_ratio, pressure):
+        """Densidad aproximada del aire húmedo, kg/m³."""
+        t_k = temperature + 273.15
+
+        pv = pressure * humidity_ratio / (Psychrometrics.MOLECULAR_RATIO + humidity_ratio)
+        p_dry = max(100.0, pressure - pv)
+
+        return (
+            p_dry / (Psychrometrics.r_dry * t_k) +
+            pv / (Psychrometrics.r_vapour * t_k)
+        )
+
+    @staticmethod
+    def dry_air_mass(volume, temperature, humidity_ratio, pressure):
+        """
+        Masa aproximada de aire seco de una estancia.
+
+        Se obtiene a partir de la ecuación de gas ideal para el aire seco.
+        La aproximación es suficiente para el balance de humedad del modelo.
+        """
+        t_k = temperature + 273.15
+
+        pv = pressure * humidity_ratio / (Psychrometrics.MOLECULAR_RATIO + humidity_ratio)
+        p_dry = max(100.0, pressure - pv)
+
+        return max(0.01, p_dry * volume / (Psychrometrics.r_dry * t_k))
+
+    def saturation_humidity_ratio(self, temperature, pressure):
+        """Humedad específica de saturación, kg/kg aire seco."""
+        return self.humidity_ratio(temperature, 100.0, pressure)
+
+    def wet_bulb_temperature_c(self, temperature,
+                              humidity_ratio, pressure):
+        """
+        Calcula la temperatura de bulbo húmedo termodinámica.
+
+        Utiliza CoolProp cuando está disponible.
+        En su ausencia, resuelve el balance de entalpía de saturación
+        mediante bisección.
+
+        No constituye un cálculo PMV ni un índice normalizado de confort.
+        """
+
+        t = float(temperature)
+        w = max(0.0, float(humidity_ratio))
+
+        w_sat = self.humidity_ratio(
+            t,
+            100.0,
+            pressure
+        )
+
+        if w >= w_sat:
+            return t
+
+        # CoolProp: B representa la temperatura de bulbo húmedo.
+        if getattr(self, "coolprop", False):
+
+            try:
+                return float(
+                    self._ha(
+                        "B",
+                        "T", t + 273.15,
+                        "P", pressure,
+                        "W", w
+                    )
+                ) - 273.15
+
+            except Exception:
+                pass
+
+        # --------------------------------------------------------------
+        # Alternativa psicrométrica por balance de entalpía.
+        # Unidades de entalpía: kJ/kg de aire seco.
+        # --------------------------------------------------------------
+
+        h_air = (
+            1.006 * t
+            + w * (2501.0 + 1.86 * t)
+        )
+
+        def residual(t_wb):
+
+            w_sat_wb = self.humidity_ratio(
+                t_wb,
+                100.0,
+                pressure
+            )
+
+            h_sat = (
+                1.006 * t_wb
+                + w_sat_wb
+                * (2501.0 + 1.86 * t_wb)
+            )
+
+            h_liquid = (
+                4.186 * t_wb
+            )
+
+            return (
+                h_sat
+                - h_air
+                - (w_sat_wb - w) * h_liquid
+            )
+
+        low = -80.0
+        high = t
+
+        for _ in range(70):
+
+            middle = (
+                low + high
+            ) / 2.0
+
+            if residual(middle) > 0.0:
+                high = middle
+            else:
+                low = middle
+
+        return (
+            low + high
+        ) / 2.0
+
+    def latent_heat_vaporization_j_kg(self, temperature_c):
+        """Calor latente de vaporización del agua en función de T (J/kg)."""
+        return max(2200000.0, (2501.0 - 2.326 * float(temperature_c)) * 1000.0)
+
+    @staticmethod
+    def atmospheric_pressure_from_altitude(altitude_m):
+        """Presión atmosférica estándar (Pa) según altitud sobre el nivel del mar (m)."""
+        h = clamp(float(altitude_m), -500.0, 9000.0)
+        return 101325.0 * ((1.0 - 2.25577e-5 * h) ** 5.25588)
+
+# ---------------------------------------------------------------------------
+# MODELO FISICO MULTIESTANCIA
+# ---------------------------------------------------------------------------
+
+class Room:
+    R_SI = 0.13
+    BETA_LEWIS = 0.0030
+    H_EXT = 25.0
+    INTERNAL_AREA_FACTOR = 3.5
+    DEFAULT_THERMAL_MASS = 100000.0
+
+    def __init__(self, data):
+        self.data = data
+
+    def __getitem__(self, key):
+        return self.data[key]
+
+    def __setitem__(self, key, value):
+        self.data[key] = value
+
+    def get(self, key, default=None):
+        return self.data.get(key, default)
+
+    def get_param(self, config, key, default=None):
+        """Valor propio de la estancia o, si no existe, el global."""
+        value = self.get(key)
+        if value is not None and value != "":
+            return value
+        return config.get(key, default)
+
+    def volume(self):
+        """Volumen de una estancia en m³."""
+        return max(0.1, float(self["height"]) * float(self["floor_area"]))
+
+    def window_area_total(self):
+        """
+        Devuelve la superficie total de los huecos acristalados.
+
+        Si existen grupos de ventanas, suma sus superficies.
+        Para configuraciones antiguas utiliza window_area.
+        """
+
+        groups = self.get("window_groups")
+
+        if isinstance(groups, list) and groups:
+            return sum(
+                max(0.0, float(group.get("area_m2", 0.0)))
+                for group in groups
+            )
+        return max(0.0, float(self.get("window_area", 0.0)))
+
+    def wall_panels(self):
+        """Devuelve las superficies de muro exterior y sus U/orientaciones."""
+        groups = self.get("wall_groups")
+        if isinstance(groups, list) and groups:
+            panels = []
+            for group in groups:
+                area = max(0.0, float(group.get("area_m2", 0.0)))
+                u_value = max(0.0, float(group.get("u_value", self.get("wall_u", 0.0))))
+                orientation = group.get("orientation", "AVERAGE")
+                if area > 0.0 and u_value > 0.0:
+                    panels.append((area, u_value, orientation))
+            return panels
+
+        area = max(0.0, float(self.get("wall_area", 0.0)))
+        u_value = max(0.0, float(self.get("wall_u", 0.0)))
+        if area <= 0.0 or u_value <= 0.0:
+            return []
+        return [(area, u_value, self.get("wall_orientation", "AVERAGE"))]
+
+    def wall_surface_external_conditions(self, config, weather, day_offset=0):
+        """Devuelve (área, U, T_sol-aire) por cada paño exterior."""
+        tout = float(weather["temperature"])
+        ghi = max(0.0, float(weather.get("solar", 0.0)))
+        hour = int(weather.get("hour", 12))
+        dni = weather.get("dni")
+        dhi = weather.get("dhi")
+        timestamp = weather.get("timestamp")
+        alpha_ext = clamp(float(config.get("exterior_absorptance", 0.55)), 0.0, 1.0)
+        sky_loss_k = 2.0 if ghi < 5.0 else 0.5
+
+        result = []
+        for area, u_value, orientation in self.wall_panels():
+            irradiance = solar_irradiance_on_vertical_facade(
+                ghi, hour, orientation, config, day_offset, dni, dhi, timestamp
+            )
+            t_sol_air = tout + alpha_ext * irradiance / max(1.0, self.H_EXT) - sky_loss_k
+            result.append((area, u_value, t_sol_air))
+        return result
+
+    def envelope_ua(self):
+        """Conductancia de toda la envolvente, sin ventilación, en W/K."""
+        ua_wall = sum(area * u_value for area, u_value, _ in self.wall_panels())
+        floor_u_exposed = max(0.0, float(self.get("floor_u", 0.0)))
+        ground_u_raw = self.get("floor_ground_u")
+        floor_u_ground = floor_u_exposed if ground_u_raw in (None, "") else max(0.0, float(ground_u_raw))
+        ua_floor_ground = (
+            max(0.0, float(self.get("floor_area", 0.0))) * floor_u_ground
+            if bool(self.get("floor_against_ground", True)) else 0.0
+        )
+        ua_floor_exposed = max(0.0, float(self.get("floor_exposed_area", 0.0))) * floor_u_exposed
+
+        return (
+            self.window_area_total() * max(0.0, float(self.get("window_u", 0.0)))
+            + ua_wall
+            + max(0.0, float(self.get("roof_area", 0.0))) * max(0.0, float(self.get("roof_u", 0.0)))
+            + ua_floor_ground
+            + ua_floor_exposed
+        )
+
+    def total_ua(self, ach_override=None, temperature=None,
+                 humidity_ratio=0.0, pressure=Psychrometrics.P_ATM):
+        """
+        Calcula la conductancia térmica total de una estancia.
+
+        Si se proporcionan temperatura, humedad específica y presión,
+        calcula el UA de ventilación a partir de la masa de aire seco.
+
+        Sin esos parámetros utiliza la aproximación convencional
+        basada en RHO_AIR y CP_AIR.
+        """
+
+        ach = (
+            float(self.get("air_changes_h", 0.0))
+            if ach_override is None
+            else max(0.0, float(ach_override))
+        )
+
+        vol = self.volume()
+
+        if temperature is None:
+            ua_vent = Psychrometrics.VENT_HEAT_W_PER_M3H_K * ach * vol
+        else:
+            dry_mass = Psychrometrics.dry_air_mass(
+                vol,
+                float(temperature),
+                max(0.0, float(humidity_ratio)),
+                pressure
+            )
+            cp_moist = (
+                Psychrometrics.CP_AIR
+                + Psychrometrics.CP_VAPOUR * max(0.0, float(humidity_ratio))
+            )
+            mass_flow_kg_s = dry_mass * ach / 3600.0
+            ua_vent = mass_flow_kg_s * cp_moist
+
+        return max(0.0, self.envelope_ua() + ua_vent)
+
+    def total_capacity(self, thermal_mass_override=None):
+        """Capacidad térmica efectiva de la estancia, J/K."""
+        vol = self.volume()
+        mass_area = (
+            float(self.get("thermal_mass_j_m2k", self.DEFAULT_THERMAL_MASS))
+            if thermal_mass_override is None
+            else float(thermal_mass_override)
+        )
+        return (
+            Psychrometrics.RHO_AIR * Psychrometrics.CP_AIR * vol
+            + max(0.0, mass_area) * float(self["floor_area"])
+        )
+
+    def air_capacity(self, temperature, humidity_ratio, pressure):
+        """Capacidad térmica exclusivamente del aire húmedo de la estancia (J/K)."""
+        dry_mass = Psychrometrics.dry_air_mass(
+            self.volume(), temperature, humidity_ratio, pressure
+        )
+        cp_moist = Psychrometrics.CP_AIR + Psychrometrics.CP_VAPOUR * max(0.0, float(humidity_ratio))
+        return max(100.0, dry_mass * cp_moist)
+
+    def mass_capacity(self, thermal_mass_override=None):
+        """Capacidad térmica de la masa constructiva (muros/forjados) de la estancia (J/K)."""
+        mass_area = (
+            float(self.get("thermal_mass_j_m2k", self.DEFAULT_THERMAL_MASS))
+            if thermal_mass_override is None
+            else float(thermal_mass_override)
+        )
+        return max(1000.0, max(0.0, mass_area) * float(self["floor_area"]))
+
+    def internal_coupling_ua(self, config):
+        """
+        Conductancia de acoplamiento convectivo-radiativo entre el aire interior
+        y la masa térmica envolvente (W/K). Se estima el área interna efectiva
+        como ~3.5 veces la superficie en planta (suelo + techo + tabiques).
+        """
+        h_int = max(
+            0.5,
+            float(
+                self.get_param(
+                    config,
+                    "internal_coupling_w_m2k",
+                    config.get("internal_coupling_w_m2k", 8.0)
+                )
+            )
+        )
+        internal_area = self.INTERNAL_AREA_FACTOR * float(self["floor_area"])
+        return h_int * internal_area
+
+    def occupancy(self, config, hour):
+        """Número de personas presentes en la estancia.
+
+        Si la hora de inicio es mayor que la de fin, el horario cruza
+        la medianoche (por ejemplo, de 22 h a 7 h).
+        """
+        people_override = self.get("_people_override")
+        if people_override is not None:
+            return max(0, int(people_override))
+
+        start = int(config.get("occupancy_start", 8))
+        end = int(config.get("occupancy_end", 24))
+        hour = int(hour) % 24
+
+        if start == end:
+            present = False
+        elif start < end:
+            present = start <= hour < end
+        else:
+            present = hour >= start or hour < end
+
+        if not present:
+            return 0
+
+        return max(0, int(self.get("people", 0)))
+
+    def solar_gain_w(self, weather, config, hour=None, day_offset=0):
+        """
+        Calcula la ganancia solar transmitida al interior de una estancia.
+
+        Cada grupo de ventanas define:
+            orientation: orientación de la fachada.
+            area_m2: superficie total del hueco.
+            g_factor: factor solar del acristalamiento.
+            shade_factor: reducción por sombreamiento.
+
+        La superficie acristalada efectiva se obtiene multiplicando
+        la superficie del hueco por solar_glazing_area_factor.
+
+        La irradiancia global, directa y difusa procede del perfil
+        meteorológico exterior.
+        """
+
+        if not config.get("solar_enabled", True):
+            return 0.0
+
+        if isinstance(weather, dict):
+            ghi = max(0.0, float(weather.get("solar", 0.0)))
+            dni = weather.get("dni")
+            dhi = weather.get("dhi")
+            timestamp = weather.get("timestamp")
+            solar_hour = int(weather.get("hour", 0 if hour is None else hour))
+        else:
+
+            # Compatibilidad con llamadas antiguas.
+            ghi = max(0.0, float(weather))
+            dni = None
+            dhi = None
+            timestamp = None
+            solar_hour = 0 if hour is None else int(hour)
+
+        groups = self.get("window_groups")
+        if not isinstance(groups, list) or not groups:
+
+            # Compatibilidad con estancias configuradas anteriormente.
+            groups = [
+                {
+                    "orientation": "AVERAGE",
+                    "area_m2": self.get("window_area", 0.0),
+                    "g_factor": config.get("solar_factor", 0.55),
+                    "shade_factor": config.get("solar_shading_factor", 1.0)
+                }
+            ]
+
+        glazing_factor = clamp(
+            float(config.get("solar_glazing_area_factor", 0.90)), 0.0, 1.0
+        )
+
+        total_solar_w = 0.0
+
+        for group in groups:
+            area = max(0.0, float(group.get("area_m2", 0.0)))
+            g_factor = clamp(
+                float(group.get("g_factor", config.get("solar_factor", 0.55))),
+                0.0, 1.0
+            )
+            shade_factor = clamp(
+                float(group.get("shade_factor", config.get("solar_shading_factor", 1.0))),
+                0.0, 1.0
+            )
+            orientation = group.get("orientation", "AVERAGE")
+
+            facade_irradiance = solar_irradiance_on_vertical_facade(
+                ghi, solar_hour, orientation, config, day_offset, dni, dhi, timestamp
+            )
+            effective_glazing_area = area * glazing_factor
+            total_solar_w += (
+                effective_glazing_area * g_factor * shade_factor * facade_irradiance
+            )
+
+        return max(0.0, total_solar_w)
+
+    def effective_base_ach(self, t_indoor, tout, wind_speed):
+        """
+        Infiltración base variable con el tiro térmico (|ΔT|) y la velocidad del viento,
+        anclada al ACH nominal en condiciones de referencia (ΔT = 10 K, v = 2.5 m/s).
+        """
+        ach_nom = max(0.0, float(self.get("air_changes_h", 0.0)))
+        if ach_nom <= 0.0:
+            return 0.0
+
+        delta_t = abs(float(t_indoor) - float(tout))
+        v = max(0.0, float(wind_speed))
+
+        # Modelo de cuadratura Sherman-Grimsrud normalizado
+        ref_term = math.sqrt(0.015 * 10.0 + 0.025 * (2.5 ** 2))
+        curr_term = math.sqrt(0.015 * delta_t + 0.025 * (v ** 2))
+        factor = clamp(curr_term / max(1e-6, ref_term), 0.35, 2.5)
+
+        return ach_nom * factor
+
+    def window_airflow(self, weather, t_indoor=None):
+        """
+        Caudal de ventilación natural por ventanas (m³/h) usando las claves nativas
+        de la estancia (windows_open, window_area / grupos windows,
+        window_discharge_coefficient) y el modelo de hueco único de Phaff y De Gids.
+
+        Si existe un caudal personalizado, tiene prioridad.
+
+        En caso contrario, calcula el caudal a partir de la superficie efectiva
+        de apertura, la velocidad del viento y el tiro térmico, sin factores
+        auxiliares desconectados de la interfaz.
+
+        Es una aproximación simplificada. No resuelve presiones de fachada,
+        ventilación cruzada ni diferencias de presión por altura.
+
+        - Modo 'single_sided' (defecto): fórmula empírica de Phaff y De Gids
+          combinando viento y tiro térmico en cuadratura.
+        - Modo 'cross': ventilación cruzada si hay huecos en fachadas opuestas.
+        """
+        if not self.get("windows_open", False):
+            return 0.0
+
+        custom_flow = self.get("window_airflow_m3_h")
+        if custom_flow is not None:
+            return max(0.0, float(custom_flow))
+
+        total_win_area = self.window_area_total()
+        open_ratio = clamp(float(self.get("window_open_ratio", 0.5)), 0.0, 1.0)
+        area = total_win_area * open_ratio
+        if area <= 0.0:
+            return 0.0
+
+        wind_speed = max(0.0, float(weather.get("wind_speed_m_s", 0.0)))
+
+        tout = float(weather.get("temperature", 15.0))
+        tin = float(t_indoor) if t_indoor is not None else tout
+        delta_t = abs(tin - tout)
+
+        open_height = max(0.2, float(self.get("window_open_height", 1.2)))
+        vent_mode = self.get("window_ventilation_mode", "single_sided")
+
+        if vent_mode == "cross":
+            cd = clamp(float(self.get("window_discharge_coefficient", 0.60)), 0.05, 1.0)
+            q_m3_s = cd * area * wind_speed * 0.5
+        else:
+            # Phaff & De Gids: viento y tiro térmico en cuadratura
+            c1, c2, c3 = 0.001, 0.0035, 0.01
+            v_eff = math.sqrt(c1 * (wind_speed ** 2) + c2 * open_height * delta_t + c3)
+            q_m3_s = 0.5 * area * v_eff
+
+        return max(0.0, q_m3_s * 3600.0)
+
+    def envelope_conductance_and_equivalent_temp(self, config, weather, day_offset=0):
+        """UA y temperatura equivalente de muros, cubierta, vidrios y suelos."""
+        tout = float(weather["temperature"])
+        ghi = max(0.0, float(weather.get("solar", 0.0)))
+        alpha_ext = clamp(float(config.get("exterior_absorptance", 0.55)), 0.0, 0.95)
+        sky_loss_k = 2.0 if ghi < 5.0 else 0.5
+
+        # La cubierta puede ser horizontal o inclinada; su azimut solo afecta
+        # cuando tilt_deg es distinto de cero.
+        roof_irradiance = solar_irradiance_on_tilted_plane(
+            ghi, int(weather.get("hour", 12)),
+            float(self.get("roof_tilt_deg", 0.0)),
+            float(self.get("roof_azimuth_deg", 180.0)),
+            config, day_offset, weather.get("dni"), weather.get("dhi"), weather.get("timestamp")
+        )
+        t_sol_air_roof = tout + alpha_ext * roof_irradiance / max(1.0, self.H_EXT) - sky_loss_k
+
+        wall_conditions = self.wall_surface_external_conditions(config, weather, day_offset)
+        ua_wall = sum(area * u_value for area, u_value, _ in wall_conditions)
+        weighted_wall_t = sum(area * u_value * t_sa for area, u_value, t_sa in wall_conditions)
+        t_sol_air_wall = weighted_wall_t / ua_wall if ua_wall > 1e-9 else tout
+
+        t_ground = float(config.get("ground_temperature", 0.65 * 14.0 + 0.35 * tout))
+        floor_on_ground = bool(self.get("floor_against_ground", True))
+        t_floor_ground = t_ground
+        t_floor_exposed = tout
+
+        floor_u = max(0.0, float(self.get("floor_u", 0.0)))
+        ground_u_raw = self.get("floor_ground_u")
+        ground_u = floor_u if ground_u_raw in (None, "") else max(0.0, float(ground_u_raw))
+        ua_floor_ground = max(0.0, float(self.get("floor_area", 0.0))) * ground_u if floor_on_ground else 0.0
+        ua_floor_exposed = max(0.0, float(self.get("floor_exposed_area", 0.0))) * floor_u
+        ua_roof = max(0.0, float(self.get("roof_area", 0.0))) * max(0.0, float(self.get("roof_u", 0.0)))
+        ua_win = self.window_area_total() * max(0.0, float(self.get("window_u", 0.0)))
+
+        ua_env = ua_wall + ua_roof + ua_floor_ground + ua_floor_exposed + ua_win
+        if ua_env <= 1e-9:
+            return 0.0, tout, t_sol_air_wall, t_sol_air_roof, t_floor_ground
+
+        weighted_t = weighted_wall_t + ua_roof * t_sol_air_roof
+        weighted_t += ua_floor_ground * t_floor_ground + ua_floor_exposed * t_floor_exposed
+        weighted_t += ua_win * tout
+        t_env_eq = weighted_t / ua_env
+        return ua_env, t_env_eq, t_sol_air_wall, t_sol_air_roof, t_floor_ground
+
+    def compute_surface_condensation(self, state, config, weather, psych, pressure, dt_s, day_offset=0):
+        """
+        Evalúa T_si = T_in - U * R_si * (T_in - T_ext_superficie) para cada cerramiento
+        de la estancia (vidrios, muros, cubierta, suelo) con R_si = 0.13 m²K/W.
+        Extrae vapor por difusión (relación de Lewis, beta = 0.003 kg/m²s) en todas
+        las superficies bajo punto de rocío y devuelve:
+          - condensed_kg: masa total condensada en el subpaso (kg)
+          - glass_condensed_kg: masa condensada específicamente en vidrios (kg)
+          - latent_heat_w: potencia térmica latente liberada al interior (W)
+          - min_surface_temp: temperatura superficial interior más fría (°C)
+        """
+        t_air = float(state["temperature"])
+        w = max(0.0, float(state["w"]))
+        tout = float(weather["temperature"])
+
+        _, _, t_wall_ext, t_roof_ext, t_floor_ext = (
+            self.envelope_conductance_and_equivalent_temp(config, weather, day_offset)
+        )
+
+        surfaces = [
+            ("glass", self.window_area_total(), max(0.0, float(self.get("window_u", 0.0))), tout),
+            ("roof", max(0.0, float(self.get("roof_area", 0.0))), max(0.0, float(self.get("roof_u", 0.0))), t_roof_ext)
+        ]
+        for wall_area, wall_u, wall_t_ext in self.wall_surface_external_conditions(config, weather, day_offset):
+            surfaces.append(("wall", wall_area, wall_u, wall_t_ext))
+
+        floor_u_exposed = max(0.0, float(self.get("floor_u", 0.0)))
+        ground_u_raw = self.get("floor_ground_u")
+        floor_u_ground = floor_u_exposed if ground_u_raw in (None, "") else max(0.0, float(ground_u_raw))
+        if bool(self.get("floor_against_ground", True)):
+            surfaces.append(("floor_ground", max(0.0, float(self.get("floor_area", 0.0))), floor_u_ground, t_floor_ext))
+        if float(self.get("floor_exposed_area", 0.0)) > 0.0:
+            surfaces.append(("floor_exposed", max(0.0, float(self.get("floor_exposed_area", 0.0))), floor_u_exposed, tout))
+
+        min_t_si = t_air
+        total_cond_rate_kg_s = 0.0
+        glass_cond_rate_kg_s = 0.0
+
+        for surf_type, area, u_val, t_ext_s in surfaces:
+            if area <= 0.0 or u_val <= 0.0:
+                continue
+
+            # Resistencia total mínima >= R_si para evitar T_si < T_ext en U muy altos
+            u_eff = min(u_val, 1.0 / self.R_SI)
+            t_si = t_air - u_eff * self.R_SI * (t_air - t_ext_s)
+
+            if t_si < min_t_si:
+                min_t_si = t_si
+
+            if surf_type == "glass":
+                state["glass_temperature"] = t_si
+
+            w_sat_si = psych.saturation_humidity_ratio(t_si, pressure)
+            if w > w_sat_si:
+                rate = self.BETA_LEWIS * area * (w - w_sat_si)
+                total_cond_rate_kg_s += rate
+                if surf_type == "glass":
+                    glass_cond_rate_kg_s += rate
+
+        state["min_surface_temperature"] = min_t_si
+
+        if total_cond_rate_kg_s <= 0.0:
+            return 0.0, 0.0, 0.0, min_t_si
+
+        buffer_factor = max(
+            1.0,
+            float(
+                self.get_param(
+                    config, "hygroscopic_buffer_factor",
+                    config.get("hygroscopic_buffer_factor", 2.5)
+                )
+            )
+        )
+        effective_mass = max(0.01, float(state["dry_air_kg"]) * buffer_factor)
+
+        # Limitar extracción para no caer por debajo de la saturación de la superficie más fría
+        w_sat_min = psych.saturation_humidity_ratio(min_t_si, pressure)
+        max_extractable = max(0.0, (w - w_sat_min) * effective_mass)
+
+        condensed_kg = min(max_extractable, total_cond_rate_kg_s * dt_s)
+        ratio_glass = glass_cond_rate_kg_s / total_cond_rate_kg_s
+        glass_condensed_kg = condensed_kg * ratio_glass
+
+        h_fg_local = psych.latent_heat_vaporization_j_kg(t_air)
+        latent_heat_w = (condensed_kg * h_fg_local) / max(1e-6, dt_s)
+
+        return condensed_kg, glass_condensed_kg, latent_heat_w, min_t_si
+
+
+def clamp(value, low, high):
+    return max(low, min(high, value))
+
+def exact_thermal_step(t0, tout, ua, capacity, gains_w, dt_s):
+    """
+    Solución exacta de:
+        C*dT/dt = UA*(Text-T) + ganancias
+
+    Se supone que UA, Text y las ganancias permanecen constantes
+    durante el subpaso.
+    """
+    if capacity <= 0:
+        return t0
+
+    if ua <= 1e-12:
+        return t0 + gains_w * dt_s / capacity
+
+    decay = math.exp(-ua * dt_s / capacity)
+
+    return (
+        tout +
+        (t0 - tout) * decay +
+        (gains_w / ua) * (1.0 - decay)
+    )
+
+def fetch_open_meteo_weather(config, forecast_hours=24):
+    """
+    Descarga un perfil meteorológico horario de Open-Meteo.
+
+    Utiliza las coordenadas GPS y, opcionalmente, la altitud
+    configuradas para la vivienda.
+
+    Obtiene:
+        - Temperatura exterior.
+        - Humedad relativa exterior.
+        - Radiación global horizontal GHI.
+        - Radiación directa normal DNI.
+        - Radiación difusa horizontal DHI.
+        - Velocidad y dirección del viento.
+
+    Devuelve un diccionario preparado para incorporarse
+    directamente a la configuración JSON.
+
+    El horizonte se inicia en la hora de predicción disponible
+    más próxima y cubre forecast_hours horas.
+    """
+
+    latitude = float(config["latitude_deg"])
+    longitude = float(config["longitude_deg"])
+
+    if not -90.0 <= latitude <= 90.0:
+        raise ValueError(
+            "La latitud debe estar entre -90 y 90 grados."
+        )
+
+    if not -180.0 <= longitude <= 180.0:
+        raise ValueError(
+            "La longitud debe estar entre -180 y 180 grados."
+        )
+
+    forecast_hours = int(forecast_hours)
+
+    if not 1 <= forecast_hours <= 384:
+        raise ValueError(
+            "El horizonte debe estar entre 1 y 384 horas."
+        )
+
+    hourly_variables = ",".join((
+        "temperature_2m",
+        "relative_humidity_2m",
+        "shortwave_radiation",
+        "direct_normal_irradiance",
+        "diffuse_radiation",
+        "wind_speed_10m",
+        "wind_direction_10m"
+    ))
+
+    params = {
+        "latitude": latitude,
+        "longitude": longitude,
+        "hourly": hourly_variables,
+        "forecast_hours": forecast_hours,
+        "timezone": "auto",
+        "wind_speed_unit": "ms",
+        "timeformat": "iso8601"
+    }
+
+    altitude = config.get("altitude_m")
+
+    if altitude is not None and str(altitude).strip():
+        params["elevation"] = float(altitude)
+
+    url = (
+        "https://api.open-meteo.com/v1/forecast?"
+        + urlencode(params)
+    )
+
+    request = Request(
+        url,
+        headers={
+            "User-Agent": "perdTerm-Grok/1.0"
+        }
+    )
+
+    try:
+        with urlopen(request, timeout=25) as response:
+            payload = json.loads(
+                response.read().decode("utf-8")
+            )
+
+    except Exception as exc:
+        raise RuntimeError(
+            "No se pudo obtener el perfil meteorológico "
+            "de Open-Meteo: %s" % exc
+        )
+
+    if "error" in payload and payload["error"]:
+        raise RuntimeError(
+            payload.get(
+                "reason",
+                "Open-Meteo ha devuelto un error."
+            )
+        )
+
+    hourly = payload.get("hourly", {})
+
+    times = hourly.get("time", [])
+
+    if len(times) < forecast_hours:
+        raise RuntimeError(
+            "Open-Meteo ha devuelto menos horas de las solicitadas."
+        )
+
+    def get_series(key):
+        values = hourly.get(key)
+
+        if values is None:
+            return [None] * len(times)
+
+        return values
+
+    series = {
+        "temperature": get_series("temperature_2m"),
+        "rh": get_series("relative_humidity_2m"),
+        "ghi": get_series("shortwave_radiation"),
+        "dni": get_series("direct_normal_irradiance"),
+        "dhi": get_series("diffuse_radiation"),
+        "wind": get_series("wind_speed_10m"),
+        "direction": get_series("wind_direction_10m")
+    }
+
+    rows = []
+    timestamps = []
+
+    for i in range(forecast_hours):
+
+        timestamp = str(times[i])
+
+        try:
+            dt = datetime.fromisoformat(
+                timestamp
+            )
+        except ValueError:
+            raise RuntimeError(
+                "Fecha meteorológica no válida: %s"
+                % timestamp
+            )
+
+        def numeric(key, default=None):
+            value = series[key][i]
+
+            if value is None:
+                return default
+
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return default
+
+        temperature = numeric("temperature")
+        rh = numeric("rh")
+
+        if temperature is None or rh is None:
+            raise RuntimeError(
+                "Temperatura o humedad exterior no disponibles "
+                "para %s." % timestamp
+            )
+
+        ghi = numeric("ghi", 0.0)
+        wind = numeric("wind", 0.0)
+        direction = numeric("direction", 0.0)
+
+        dni = numeric("dni")
+        dhi = numeric("dhi")
+
+        # Estructura:
+        # [hora local, T, HR, GHI, viento, dirección, DNI, DHI]
+        rows.append([
+            dt.hour,
+            temperature,
+            rh,
+            max(0.0, ghi),
+            max(0.0, wind),
+            direction,
+            None if dni is None else max(0.0, dni),
+            None if dhi is None else max(0.0, dhi)
+        ])
+
+        timestamps.append(timestamp)
+
+    return {
+        "weather": rows,
+        "weather_times": timestamps,
+        "weather_timezone": payload.get("timezone"),
+        "weather_utc_offset_seconds": payload.get(
+            "utc_offset_seconds"
+        ),
+        "weather_source": "Open-Meteo",
+        "weather_fetched_at": datetime.now().isoformat(
+            timespec="seconds"
+        )
+    }
+
+def last_sunday_of_month(year, month):
+    """
+    Obtiene la fecha del último domingo de un mes.
+    """
+
+    last_day = calendar.monthrange(year, month)[1]
+
+    last_date = date(
+        year,
+        month,
+        last_day
+    )
+
+    return (
+        last_date
+        - timedelta(days=(last_date.weekday() + 1) % 7)
+    )
+
+def solar_utc_offset(day, config):
+    """
+    Obtiene el desfase horario respecto a UTC.
+
+    Por defecto utiliza el horario de España peninsular:
+    UTC+1 en invierno y UTC+2 en verano.
+
+    Puede sobrescribirse mediante solar_utc_offset_hours.
+    """
+
+    configured = config.get("solar_utc_offset_hours")
+
+    if configured is not None:
+        return float(configured)
+
+    dst_start = last_sunday_of_month(
+        day.year, 3
+    )
+
+    dst_end = last_sunday_of_month(
+        day.year, 10
+    )
+
+    if dst_start <= day < dst_end:
+        return 2.0
+
+    return 1.0
+
+def solar_position(hour, config, day_offset=0,
+                   timestamp=None):
+    """
+    Calcula la posición solar.
+
+    Prioridad:
+        1. pvlib, algoritmo NREL SPA.
+        2. Aproximación NOAA como alternativa sin dependencias.
+
+    Devuelve:
+        elevación solar (grados),
+        azimut solar (grados desde el norte, sentido horario),
+        coseno del ángulo cenital.
+    """
+
+    # --------------------------------------------------------------
+    # 1. OBTENCIÓN DE LA FECHA Y HORA
+    # --------------------------------------------------------------
+
+    if timestamp:
+
+        try:
+            solar_dt = datetime.fromisoformat(
+                str(timestamp)
+            )
+
+        except ValueError:
+            raise ValueError(
+                "Timestamp solar no válido: %s" % timestamp
+            )
+
+        if solar_dt.tzinfo is None:
+
+            offset_seconds = config.get(
+                "weather_utc_offset_seconds"
+            )
+
+            if offset_seconds is None:
+                offset_hours = solar_utc_offset(
+                    solar_dt.date(),
+                    config
+                )
+                offset_seconds = offset_hours * 3600.0
+
+            tz = timezone(
+                timedelta(seconds=float(offset_seconds))
+            )
+
+            solar_dt = solar_dt.replace(
+                tzinfo=tz
+            )
+
+    else:
+
+        solar_date = str(
+            config.get(
+                "solar_date",
+                date.today().isoformat()
+            )
+        )
+
+        base_date = date.fromisoformat(
+            solar_date[:10]
+        )
+
+        current_date = (
+            base_date + timedelta(days=int(day_offset))
+        )
+
+        offset_hours = solar_utc_offset(
+            current_date,
+            config
+        )
+
+        tz = timezone(
+            timedelta(hours=offset_hours)
+        )
+
+        solar_dt = (
+            datetime.combine(
+                current_date,
+                time.min
+            ).replace(tzinfo=tz)
+            + timedelta(hours=float(hour))
+        )
+
+    # La radiación Open-Meteo es un promedio de la hora anterior.
+    # Por tanto, se utiliza su instante central.
+    reference = config.get(
+        "solar_hour_reference",
+        "interval_end"
+    )
+
+    if reference == "interval_end":
+
+        solar_dt -= timedelta(
+            minutes=30
+        )
+
+    elif reference not in ("instant", "interval_start"):
+
+        raise ValueError(
+            "solar_hour_reference debe ser "
+            "interval_end, interval_start o instant."
+        )
+
+    elif reference == "interval_start":
+
+        solar_dt += timedelta(
+            minutes=30
+        )
+
+    latitude = float(
+        config.get("latitude_deg", 42.5)
+    )
+
+    longitude = float(
+        config.get("longitude_deg", -8.0)
+    )
+
+    altitude = config.get("altitude_m")
+
+    # --------------------------------------------------------------
+    # 2. PVLIB: NREL SPA
+    # --------------------------------------------------------------
+
+    try:
+        import pandas as pd
+        from pvlib.solarposition import get_solarposition
+
+        times = pd.DatetimeIndex([
+            solar_dt
+        ])
+
+        position = get_solarposition(
+            times,
+            latitude=latitude,
+            longitude=longitude,
+            altitude=(
+                None if altitude is None
+                else float(altitude)
+            ),
+            method="nrel_numpy"
+        )
+
+        elevation = float(
+            position["elevation"].iloc[0]
+        )
+
+        azimuth = float(
+            position["azimuth"].iloc[0]
+        ) % 360.0
+
+        cos_zenith = math.sin(
+            math.radians(elevation)
+        )
+
+        return (
+            elevation,
+            azimuth,
+            clamp(cos_zenith, -1.0, 1.0)
+        )
+
+    except Exception:
+        # Si pvlib no está instalado o no puede calcular,
+        # se utiliza la alternativa NOAA.
+        pass
+
+    # --------------------------------------------------------------
+    # 3. ALTERNATIVA NOAA
+    # --------------------------------------------------------------
+
+    day_of_year = solar_dt.timetuple().tm_yday
+
+    days_in_year = (
+        366 if calendar.isleap(solar_dt.year)
+        else 365
+    )
+
+    decimal_hour = (
+        solar_dt.hour
+        + solar_dt.minute / 60.0
+        + solar_dt.second / 3600.0
+    )
+
+    gamma = (
+        2.0 * math.pi / days_in_year
+        * (
+            day_of_year - 1
+            + (decimal_hour - 12.0) / 24.0
+        )
+    )
+
+    equation_time = 229.18 * (
+        0.000075
+        + 0.001868 * math.cos(gamma)
+        - 0.032077 * math.sin(gamma)
+        - 0.014615 * math.cos(2.0 * gamma)
+        - 0.040849 * math.sin(2.0 * gamma)
+    )
+
+    declination = (
+        0.006918
+        - 0.399912 * math.cos(gamma)
+        + 0.070257 * math.sin(gamma)
+        - 0.006758 * math.cos(2.0 * gamma)
+        + 0.000907 * math.sin(2.0 * gamma)
+        - 0.002697 * math.cos(3.0 * gamma)
+        + 0.00148 * math.sin(3.0 * gamma)
+    )
+
+    utc_offset_hours = (
+        solar_dt.utcoffset().total_seconds() / 3600.0
+    )
+
+    time_offset = (
+        equation_time
+        + 4.0 * longitude
+        - 60.0 * utc_offset_hours
+    )
+
+    true_solar_minutes = (
+        decimal_hour * 60.0
+        + time_offset
+    )
+
+    hour_angle = math.radians(
+        true_solar_minutes / 4.0 - 180.0
+    )
+
+    lat_rad = math.radians(latitude)
+
+    cos_zenith = (
+        math.sin(lat_rad) * math.sin(declination)
+        + math.cos(lat_rad)
+        * math.cos(declination)
+        * math.cos(hour_angle)
+    )
+
+    cos_zenith = clamp(
+        cos_zenith,
+        -1.0,
+        1.0
+    )
+
+    elevation = math.degrees(
+        math.asin(cos_zenith)
+    )
+
+    azimuth = (
+        math.degrees(
+            math.atan2(
+                math.sin(hour_angle),
+                (
+                    math.cos(hour_angle)
+                    * math.sin(lat_rad)
+                    - math.tan(declination)
+                    * math.cos(lat_rad)
+                )
+            )
+        )
+        + 180.0
+    ) % 360.0
+
+    return (
+        elevation,
+        azimuth,
+        cos_zenith
+    )
+
+def solar_irradiance_on_vertical_facade(
+        ghi, hour, orientation, config, day_offset=0,
+        dni=None, dhi=None, timestamp=None):
+    """
+    Estima la irradiancia sobre una fachada vertical.
+
+    Utiliza DNI y DHI directamente cuando están disponibles.
+    Si no están disponibles, descompone GHI mediante Erbs.
+
+    Entrada:
+        ghi: irradiancia global horizontal, W/m².
+        orientation: N, NE, E, SE, S, SO, O, NO o azimut numérico.
+
+    El azimut se mide desde el norte, en sentido horario.
+
+    Se utiliza una descomposición aproximada de Erbs para estimar
+    radiación difusa y directa a partir de GHI.
+
+    La componente difusa se distribuye mediante el modelo isotrópico
+    de cielo. La reflexión del suelo utiliza solar_ground_reflectance.
+    """
+
+    ghi = max(0.0, float(ghi))
+
+    if ghi <= 0.0:
+        return 0.0
+
+    elevation, sun_azimuth, cos_zenith = solar_position(
+        hour,
+        config,
+        day_offset,
+        timestamp
+    )
+
+    if elevation <= 0.0 or cos_zenith <= 0.0:
+        return 0.0
+
+    # --------------------------------------------------------------
+    # ORIENTACIÓN
+    # --------------------------------------------------------------
+    # Orientaciones no especificadas: promedio de las ocho fachadas.
+    if isinstance(orientation, str):
+
+        orientation = orientation.strip().upper()
+
+        if orientation in (
+            "AVERAGE",
+            "MEDIA",
+            "DESCONOCIDA"
+        ):
+
+            orientations = (
+                "N", "NE", "E", "SE",
+                "S", "SO", "O", "NO"
+            )
+
+            return sum(
+                solar_irradiance_on_vertical_facade(
+                    ghi,
+                    hour,
+                    key,
+                    config,
+                    day_offset,
+                    dni,
+                    dhi,
+                    timestamp
+                )
+                for key in orientations
+            ) / len(orientations)
+
+        if orientation not in SOLAR_ORIENTATIONS:
+            raise ValueError(
+                "Orientación solar no válida: %s"
+                % orientation
+            )
+
+        facade_azimuth = SOLAR_ORIENTATIONS[orientation]
+
+    else:
+
+        facade_azimuth = float(orientation) % 360.0
+
+    # --------------------------------------------------------------
+    # 1. RADIACIÓN DIRECTA Y DIFUSA
+    # --------------------------------------------------------------
+
+    if dni is not None and dhi is not None:
+
+        # Datos directos del pronóstico meteorológico.
+        dni = max(0.0, float(dni))
+        dhi = max(0.0, float(dhi))
+
+    else:
+
+        # Respaldo para perfiles meteorológicos antiguos.
+        # Descomposición empírica de Erbs a partir de GHI.
+
+        if timestamp:
+            dt = datetime.fromisoformat(str(timestamp))
+            day_number = dt.timetuple().tm_yday
+        else:
+            base_date = date.fromisoformat(
+                str(config.get(
+                    "solar_date",
+                    date.today().isoformat()
+                ))[:10]
+            )
+
+            day_number = (
+                base_date + timedelta(days=int(day_offset))
+            ).timetuple().tm_yday
+
+        i0_normal = (
+            1367.0
+            * (
+                1.0
+                + 0.033
+                * math.cos(
+                    2.0 * math.pi * day_number / 365.0
+                )
+            )
+        )
+
+        i0_horizontal = (
+            i0_normal * cos_zenith
+        )
+
+        # Índice de claridad atmosférica.
+        kt = clamp(
+            ghi / max(1.0, i0_horizontal),
+            0.0,
+            1.2
+        )
+
+        # Fracción difusa de Erbs.
+        if kt <= 0.22:
+
+            diffuse_fraction = (
+                1.0 - 0.09 * kt
+            )
+
+        elif kt <= 0.80:
+
+            diffuse_fraction = (
+                0.9511
+                - 0.1604 * kt
+                + 4.388 * kt ** 2
+                - 16.638 * kt ** 3
+                + 12.336 * kt ** 4
+            )
+
+        else:
+
+            diffuse_fraction = 0.165
+
+        dhi = (
+            ghi * clamp(diffuse_fraction, 0.0, 1.0)
+        )
+
+        # Cerca del horizonte la descomposición directa resulta inestable.
+        dni = (
+            max(0.0, ghi - dhi)
+            / max(0.065, cos_zenith)
+        )
+
+        dni = min(
+            dni,
+            i0_normal
+        )
+
+    # --------------------------------------------------------------
+    # 2. COMPONENTE DIRECTA SOBRE EL PLANO VERTICAL
+    # --------------------------------------------------------------
+
+    cos_elevation = math.sqrt(
+        max(0.0, 1.0 - cos_zenith ** 2)
+    )
+
+    incidence_cos = (
+        cos_elevation
+        * math.cos(
+            math.radians(
+                sun_azimuth - facade_azimuth
+            )
+        )
+    )
+
+    direct_plane = (
+        dni * max(0.0, incidence_cos)
+    )
+
+    # --------------------------------------------------------------
+    # 3. COMPONENTE DIFUSA DEL CIELO
+    # --------------------------------------------------------------
+
+    # Modelo isotrópico de cielo para un plano vertical.
+    diffuse_plane = (
+        dhi * 0.5
+    )
+
+    # --------------------------------------------------------------
+    # 4. COMPONENTE REFLEJADA POR EL TERRENO
+    # --------------------------------------------------------------
+
+    albedo = clamp(
+        float(
+            config.get(
+                "solar_ground_reflectance",
+                0.20
+            )
+        ),
+        0.0,
+        1.0
+    )
+
+    ground_reflected = (
+        ghi * albedo * 0.5
+    )
+
+    return max(
+        0.0,
+        direct_plane
+        + diffuse_plane
+        + ground_reflected
+    )
+
+def solar_irradiance_on_tilted_plane(ghi, hour, tilt_deg, azimuth_deg, config,
+                                    day_offset=0, dni=None, dhi=None, timestamp=None):
+    """Irradiancia global sobre un plano inclinado (W/m²), modelo isotrópico."""
+    ghi = max(0.0, float(ghi))
+    if ghi <= 0.0:
+        return 0.0
+
+    elevation, sun_azimuth, cos_zenith = solar_position(
+        hour, config, day_offset, timestamp
+    )
+    if elevation <= 0.0 or cos_zenith <= 0.0:
+        return 0.0
+
+    if dni is None or dhi is None:
+        if timestamp:
+            day_number = datetime.fromisoformat(str(timestamp)).timetuple().tm_yday
+        else:
+            base_date = date.fromisoformat(str(config.get("solar_date", date.today().isoformat()))[:10])
+            day_number = (base_date + timedelta(days=int(day_offset))).timetuple().tm_yday
+        i0_normal = 1367.0 * (1.0 + 0.033 * math.cos(2.0 * math.pi * day_number / 365.0))
+        i0_horizontal = i0_normal * cos_zenith
+        kt = clamp(ghi / max(1.0, i0_horizontal), 0.0, 1.2)
+        if kt <= 0.22:
+            diffuse_fraction = 1.0 - 0.09 * kt
+        elif kt <= 0.80:
+            diffuse_fraction = 0.9511 - 0.1604 * kt + 4.388 * kt ** 2 - 16.638 * kt ** 3 + 12.336 * kt ** 4
+        else:
+            diffuse_fraction = 0.165
+        dhi = ghi * clamp(diffuse_fraction, 0.0, 1.0)
+        dni = min(max(0.0, ghi - dhi) / max(0.065, cos_zenith), i0_normal)
+    else:
+        dni = max(0.0, float(dni))
+        dhi = max(0.0, float(dhi))
+
+    tilt = math.radians(clamp(float(tilt_deg), 0.0, 180.0))
+    azimuth = math.radians(float(azimuth_deg) % 360.0)
+    elevation_rad = math.radians(elevation)
+    cos_incidence = (
+        math.sin(elevation_rad) * math.cos(tilt)
+        + math.cos(elevation_rad) * math.sin(tilt)
+        * math.cos(math.radians(sun_azimuth) - azimuth)
+    )
+    direct = dni * max(0.0, cos_incidence)
+    diffuse = dhi * (1.0 + math.cos(tilt)) * 0.5
+    albedo = clamp(float(config.get("solar_ground_reflectance", 0.20)), 0.0, 1.0)
+    reflected = ghi * albedo * (1.0 - math.cos(tilt)) * 0.5
+    return max(0.0, direct + diffuse + reflected)
+
+
+# ---------------------------------------------------------------------------
+# PSICROMETRIA AUXILIAR
+# ---------------------------------------------------------------------------
+
+def resolve_pressure_pa(config):
+    """Devuelve pressure_pa, calculándola desde altitude_m si no se fijó manualmente."""
+    alt = config.get("altitude_m")
+    p_cfg = float(config.get("pressure_pa", 101325.0))
+    if alt is not None and abs(p_cfg - 101325.0) < 1.0:
+        return Psychrometrics.atmospheric_pressure_from_altitude(alt)
+    return p_cfg
+
+# ---------------------------------------------------------------------------
+# CONEXIONES ENTRE ESTANCIAS
+# ---------------------------------------------------------------------------
+
+def door_buoyancy_exchange(room_a, room_b, state_a, state_b,
+                           connection, pressure):
+    """
+    Caudal bidireccional a través de una abertura interior (m³/h):
+    - Convección natural por diferencia de densidad (flotabilidad).
+    - Mezcla mínima turbulenta cuando la puerta está abierta aunque Δρ ≈ 0.
+
+    MODELO OBSOLETO?: Fórmula simplificada para una abertura vertical:
+
+        Q = Cd * A / 3 * sqrt(g * H * abs(rho_a-rho_b)/rho_mean)
+
+    Q se expresa en m³/s por sentido.
+
+    No representa un caudal neto: modela aire que sale por una zona
+    de la abertura y entra por otra debido a la diferencia de densidad.
+    """
+    conn_type = connection.get("type", "open")
+    if conn_type == "closed":
+        return 0.0
+
+    defaults = DOOR_DEFAULTS.get(conn_type, DOOR_DEFAULTS["open"])
+    open_fraction = clamp(
+        float(connection.get("opening_factor", defaults.get("opening_factor", 1.0))),
+        0.0, 1.0
+    )
+    width = max(0.0, float(connection.get("width_m", defaults["width_m"])))
+    height = max(0.0, float(connection.get("height_m", defaults["height_m"])))
+    cd = clamp(
+        float(connection.get("discharge_coefficient", defaults["discharge_coefficient"])),
+        0.05, 1.0
+    )
+    area = width * height * open_fraction
+
+    if area <= 0.0:
+        return 0.0
+
+    rho_a = Psychrometrics.air_density(state_a["temperature"], state_a["w"], pressure)
+    rho_b = Psychrometrics.air_density(state_b["temperature"], state_b["w"], pressure)
+    rho_mean = max(0.2, 0.5 * (rho_a + rho_b))
+    delta_rho = abs(rho_a - rho_b)
+
+    q_buoyancy = (
+        (cd * area / 3.0)
+        * math.sqrt(GRAVITY * height * delta_rho / rho_mean)
+        * 3600.0
+    )
+
+    # Mezcla turbulenta mínima con puerta abierta aunque Δρ = 0 (≈ 60 m³/h para hueco estándar de 1.6 m²)
+    q_min_mixing = 38.0 * area
+
+    return q_buoyancy + q_min_mixing
+
+def connection_ventilation_exchange(connection, q_window):
+    """
+    Intercambio adicional inducido por la ventilación de una estancia.
+
+    El factor representa la fracción del caudal de ventilación que
+    contribuye a la mezcla entre las estancias comunicadas.
+
+    No se interpreta como un flujo neto a través de la puerta.
+    """
+    factor = clamp(
+        float(connection.get("ventilation_transfer_factor", 0.0)),
+        0.0, 1.0
+    )
+
+    return max(0.0, q_window * factor)
+
+# 1. CONEXIONES: Integrar el intercambio inducido por ventilación exterior
+def connection_exchange_m3_h(connection, state_a, state_b,
+                             room_a, room_b, pressure):
+    """
+    Calcula el intercambio bidireccional total entre dos estancias (m³/h):
+    - Convección por flotabilidad (diferencia de densidad) o caudal fijo.
+    - Mezcla adicional inducida por apertura de ventanas en cualquiera de las dos estancias.
+    """
+    if connection.get("type", "open") == "custom":
+        custom = connection.get("airflow_m3_h", connection.get("flow_m3_h"))
+        q_base = max(0.0, float(custom)) if custom is not None else 0.0
+    else:
+        q_base = door_buoyancy_exchange(
+            room_a, room_b, state_a, state_b, connection, pressure
+        )
+
+    # Caudal de ventana activo en ambas estancias conectadas
+    q_win_a = max(0.0, float(state_a.get("_external_ventilation_m3_h", state_a.get("_window_airflow", 0.0))))
+    q_win_b = max(0.0, float(state_b.get("_external_ventilation_m3_h", state_b.get("_window_airflow", 0.0))))
+    
+    # Se usa el máximo flujo de ventana que empuja aire a través de la conexión
+    q_induced = connection_ventilation_exchange(
+        connection, max(q_win_a, q_win_b)
+    )
+
+    return q_base + q_induced
+
+# ---------------------------------------------------------------------------
+# VENTILACION EXTERIOR
+# ---------------------------------------------------------------------------
+
+def exact_2node_thermal_step(t_air0, t_mass0, tout, ua_env_vent, ua_int,
+                             c_air, c_mass, q_air, q_mass, dt_s):
+    """Integra exactamente el sistema acoplado aire-masa, incluso sin pérdidas exteriores."""
+    if dt_s <= 0.0:
+        return float(t_air0), float(t_mass0)
+
+    ca = max(1e-9, float(c_air))
+    cm = max(1e-9, float(c_mass))
+    ua_ext = max(0.0, float(ua_env_vent))
+    ua_couple = max(0.0, float(ua_int))
+
+    # Transformación y = sqrt(C) * T: la matriz resultante es simétrica.
+    a = -(ua_ext + ua_couple) / ca
+    d = -ua_couple / cm
+    b = ua_couple / math.sqrt(ca * cm)
+
+    y0_air = math.sqrt(ca) * float(t_air0)
+    y0_mass = math.sqrt(cm) * float(t_mass0)
+    f_air = (ua_ext * float(tout) + float(q_air)) / math.sqrt(ca)
+    f_mass = float(q_mass) / math.sqrt(cm)
+
+    trace_half = 0.5 * (a + d)
+    radius = math.sqrt(max(0.0, (0.5 * (a - d)) ** 2 + b * b))
+    lam1 = trace_half + radius
+    lam2 = trace_half - radius
+
+    def phi(lam):
+        x = lam * dt_s
+        if abs(x) < 1e-8:
+            return dt_s * (1.0 + 0.5 * x + x * x / 6.0)
+        return math.expm1(x) / lam
+
+    def exp_factor(lam):
+        return math.exp(max(-745.0, min(700.0, lam * dt_s)))
+
+    if radius < 1e-14:
+        # Matriz prácticamente escalar; para un sistema simétrico la parte
+        # no escalar es despreciable y se aplica la solución modal común.
+        e = exp_factor(trace_half)
+        ph = phi(trace_half)
+        y_air = e * y0_air + ph * f_air
+        y_mass = e * y0_mass + ph * f_mass
+    else:
+        # Proyectores espectrales P1=(A-lambda2 I)/(lambda1-lambda2), P2=I-P1.
+        den = lam1 - lam2
+        p11 = (a - lam2) / den
+        p12 = b / den
+        p22 = (d - lam2) / den
+        # P1*v y P2*v, por separado, para estado inicial y fuente.
+        p1_y_air = p11 * y0_air + p12 * y0_mass
+        p1_y_mass = p12 * y0_air + p22 * y0_mass
+        p1_f_air = p11 * f_air + p12 * f_mass
+        p1_f_mass = p12 * f_air + p22 * f_mass
+
+        e1, e2 = exp_factor(lam1), exp_factor(lam2)
+        ph1, ph2 = phi(lam1), phi(lam2)
+        y_air = e1 * p1_y_air + ph1 * p1_f_air + e2 * (y0_air - p1_y_air) + ph2 * (f_air - p1_f_air)
+        y_mass = e1 * p1_y_mass + ph1 * p1_f_mass + e2 * (y0_mass - p1_y_mass) + ph2 * (f_mass - p1_f_mass)
+
+    return y_air / math.sqrt(ca), y_mass / math.sqrt(cm)
+
+def ventilation_control_ach(w_inside, w_outside, w_target,
+                            ach_already_applied, ach_max, enabled):
+    """ACH automático adicional; el máximo no recorta la ventilación natural de ventana."""
+    if not enabled or w_inside <= w_target or w_outside >= w_inside:
+        return 0.0
+    return max(0.0, float(ach_max) - max(0.0, float(ach_already_applied)))
+
+
+def calculate_room_ventilation(room, state, config, weather, psych, pressure):
+    """Calcula ventilación base, ventanas físicas y ventilación automática aplicada."""
+    tin = float(state["temperature"])
+    win = max(0.0, float(state["w"]))
+    tout = float(weather["temperature"])
+    wout = psych.humidity_ratio(tout, float(weather["rh"]), pressure)
+    target_w = psych.humidity_ratio(
+        float(config["target_temperature"]), float(config["target_rh"]), pressure
+    )
+    volume = max(0.1, float(state.get("volume", room.volume())))
+    ach_base = room.effective_base_ach(
+        tin, tout, float(weather.get("wind_speed_m_s", 0.0))
+    )
+    q_window = room.window_airflow(weather, t_indoor=tin)
+    ach_window = q_window / volume
+    ach_auto = ventilation_control_ach(
+        win, wout, target_w, ach_base + ach_window,
+        max(0.0, float(config.get("ventilation_max_ach", 2.0))),
+        bool(config.get("ventilation_control", True))
+    )
+    ach_total = ach_base + ach_window + ach_auto
+    return {
+        "ach_base": ach_base,
+        "q_window_m3_h": q_window,
+        "ach_window": ach_window,
+        "ach_auto": ach_auto,
+        "ach_total": ach_total,
+        "external_m3_h": ach_total * volume
+    }
+
+# ---------------------------------------------------------------------------
+# CLIMA Y ENVOLVENTE
+# ---------------------------------------------------------------------------
+
+def align_weather_midpoint(weather_rows):
+    """
+    En Open-Meteo, GHI/DNI/DHI son promedios de la hora que termina en el sello
+    (interval_end), mientras que T, HR y viento son valores instantáneos en ese sello.
+    Interpola T, HR y viento al centro del intervalo [h-1, h] para alinearlos
+    con la radiación solar.
+    """
+    if not weather_rows or len(weather_rows) < 2:
+        return weather_rows
+
+    aligned = []
+    first = list(weather_rows[0])
+    second = weather_rows[1]
+    # Extrapolación lineal de media hora hacia atrás para que la primera
+    # fila represente también el centro de su intervalo de radiación.
+    for idx in (1, 2, 4):
+        if len(first) > idx and len(second) > idx:
+            try:
+                first[idx] = float(first[idx]) - 0.5 * (float(second[idx]) - float(first[idx]))
+            except (TypeError, ValueError):
+                pass
+    aligned.append(first)
+
+    for i in range(1, len(weather_rows)):
+        curr = list(weather_rows[i])
+        prev = weather_rows[i - 1]
+        # T, HR y viento se evalúan al centro de la hora; la radiación
+        # permanece como promedio de la hora correspondiente.
+        for idx in (1, 2, 4):
+            if len(curr) > idx and len(prev) > idx:
+                try:
+                    curr[idx] = 0.5 * (float(prev[idx]) + float(curr[idx]))
+                except (TypeError, ValueError):
+                    pass
+        aligned.append(curr)
+
+    return aligned
+
+# ---------------------------------------------------------------------------
+# EQUIPOS
+# ---------------------------------------------------------------------------
+
+def dehumidifier_capacity_kg_h(dehumidifier_l_day, temperature_c, rh_pct):
+    """
+    Capacidad real de extracción (kg/h) ajustada por temperatura y HR,
+    con corte por desescarche/congelación por debajo de 5 °C.
+    """
+    nominal = max(0.0, float(dehumidifier_l_day))
+    t = float(temperature_c)
+    rh = float(rh_pct)
+
+    if nominal <= 0.0 or t < 5.0 or rh <= 35.0:
+        return 0.0
+
+    # Anclado a condiciones estándar de catálogo (~27-30 °C, 80 % HR)
+    f_t = clamp((t - 2.0) / 25.0, 0.15, 1.15)
+    f_rh = clamp((rh - 35.0) / 45.0, 0.0, 1.15)
+    return (nominal / 24.0) * f_t * f_rh
+
+def heater_efficiency(heating_type, cop=3.0):
+    if heating_type == "heat_pump":
+        return max(1.0, float(cop))
+    if heating_type == "electric":
+        return 1.0
+    return 0.90
+
+def heater_energy_kwh(thermal_kwh, heating_type, cop=3.0):
+    if heating_type == "heat_pump":
+        return thermal_kwh / max(1.0, float(cop))
+    if heating_type == "electric":
+        return thermal_kwh
+    return thermal_kwh / max(0.1, heater_efficiency(heating_type, cop))
+
+def heater_butane_kg(thermal_kwh, heating_type):
+    if heating_type != "butane":
+        return 0.0
+    fuel_kwh = heater_energy_kwh(thermal_kwh, heating_type)
+    return fuel_kwh / 12.8
+
+# ---------------------------------------------------------------------------
+# ESTADO DE LAS ESTANCIAS
+# ---------------------------------------------------------------------------
+
+# 2. ESTADO INICIAL: Sincronizar capacidad térmica con propiedades reales del aire húmedo
+
+def update_room_thermal_properties(room, state, pressure):
+    """Actualiza masa de aire seco y capacidades térmicas separadas (aire y masa)."""
+    t = float(state["temperature"])
+    w = max(0.0, float(state["w"]))
+    vol = float(state["volume"])
+
+    dry_mass = Psychrometrics.dry_air_mass(vol, t, w, pressure)
+    c_air = room.air_capacity(t, w, pressure)
+    c_mass = room.mass_capacity()
+
+    state["dry_air_kg"] = dry_mass
+    state["air_capacity"] = c_air
+    state["mass_capacity"] = c_mass
+    state["capacity"] = c_air + c_mass
+
+def create_room_state(room, config, psych):
+    """Inicializa el estado térmico (2 nodos: aire + masa) e higrométrico."""
+    temperature = float(config["initial_temperature"])
+    # pressure = float(config["pressure_pa"])
+    pressure = resolve_pressure_pa(config)
+
+    w = psych.humidity_ratio(temperature, config["initial_rh"], pressure)
+    volume = room.volume()
+
+    state = {
+        "temperature": temperature,          # Nodo 1: Temperatura del aire (°C)
+        "mass_temperature": temperature,     # Nodo 2: Temperatura de la masa térmica (°C)
+        "min_surface_temperature": temperature,
+        "glass_temperature": temperature,
+        "w": w,
+        "volume": volume,
+        "air_capacity": 1.0,
+        "mass_capacity": 1.0,
+        "capacity": 1.0,
+        "ua_envelope": room.envelope_ua(),
+        "ua_internal": room.internal_coupling_ua(config),
+        "dry_air_kg": 1.0,
+        "condensate_kg": 0.0,
+        "condensate_hour_kg": 0.0,
+        "glass_condensate_kg": 0.0,
+        "glass_condensate_hour_kg": 0.0,
+        "dehumidified_kg": 0.0,
+        "heater_kwh": 0.0,
+        "heater_kwh_th": 0.0,
+        "heater_butane_kg": 0.0,
+        "dehumidifier_kwh": 0.0,
+        "ventilation_m3": 0.0,
+        "ventilation_minutes": 0.0,
+        "dehumidifier_minutes": 0.0,
+        "heater_minutes": 0.0,
+        "condensation": False
+    }
+    update_room_thermal_properties(room, state, pressure)
+    return state
+
+# ---------------------------------------------------------------------------
+# BALANCES DE MASA Y ENERGIA
+# ---------------------------------------------------------------------------
+
+def exchange_air_between_rooms(room_map, states, connections, pressure, dt_s):
+    """
+    Calcula los intercambios bidireccionales de aire entre estancias.
+
+    Cada estancia es un volumen de control homogéneo.
+      - Cada estancia tiene una temperatura y humedad homogéneas.
+      - El intercambio es bidireccional: igual masa de aire seco
+        entra y sale de cada estancia conectada.
+      - La transferencia de humedad se calcula mediante la diferencia
+        de humedad específica.
+      - La transferencia energética se calcula mediante la diferencia
+        de entalpía del aire húmedo.
+
+    Se conservan:
+      - El balance de masa de aire seco.
+      - El balance de humedad específica.
+      - El transporte de energía sensible.
+
+    Todas las transferencias se calculan utilizando los estados
+    iniciales del subpaso y se acumulan antes de actualizar las
+    estancias. De este modo, el resultado no depende del orden
+    en que estén definidas las conexiones.
+
+    Se limita el intercambio acumulado de cada estancia al 45 %
+    de su masa de aire seco durante un subpaso, para evitar
+    inestabilidades numéricas.
+
+    La energía intercambiada se incorpora a la capacidad térmica
+    efectiva de cada estancia, que representa conjuntamente
+    el aire y la masa térmica equivalente del recinto.
+
+    Resuelve analíticamente (solución exponencial exacta de dos zonas)
+    el intercambio de masa de vapor, calor sensible por aire y conducción
+    a través de tabiques interiores, sin necesidad de topes artificiales.
+    """
+    dt_s = max(0.0, float(dt_s))
+    if dt_s <= 0.0 or not states or not connections:
+        return
+
+    # Fotografía inmutable de los estados que participan en este subpaso.
+    snapshot = {}
+    for name, state in states.items():
+        snapshot[name] = {
+            "temperature": float(state["temperature"]),
+            "w": max(0.0, float(state["w"])),
+            "dry_air_kg": max(0.01, float(state["dry_air_kg"])),
+            "volume": max(0.1, float(state["volume"])),
+            "air_capacity": max(100.0, float(state["air_capacity"])),
+            "_window_airflow": max(0.0, float(state.get("_window_airflow", 0.0)))
+        }
+
+    edges = []
+    total_mdot = {name: 0.0 for name in states}
+    total_partition_ua = {name: 0.0 for name in states}
+
+    # Calcular todos los flujos sin modificar ningún estado.
+    for conn in connections:
+        a_name = conn.get("room_a")
+        b_name = conn.get("room_b")
+        if (a_name not in snapshot or b_name not in snapshot
+                or a_name == b_name):
+            continue
+
+        a = snapshot[a_name]
+        b = snapshot[b_name]
+        r_a = room_map[a_name]
+        r_b = room_map[b_name]
+
+        q_m3_h = connection_exchange_m3_h(
+            conn, a, b, r_a, r_b, pressure
+        )
+        m_dot = 0.0
+        if q_m3_h > 0.0:
+            q_m3_s = q_m3_h / 3600.0
+            rho_dry_a = a["dry_air_kg"] / a["volume"]
+            rho_dry_b = b["dry_air_kg"] / b["volume"]
+            m_dot = q_m3_s * 0.5 * (rho_dry_a + rho_dry_b)
+            total_mdot[a_name] += m_dot
+            total_mdot[b_name] += m_dot
+
+        ua_part = max(0.0, float(conn.get("partition_ua_w_k", 0.0)))
+        total_partition_ua[a_name] += ua_part
+        total_partition_ua[b_name] += ua_part
+
+        if m_dot > 0.0 or ua_part > 0.0:
+            edges.append((a_name, b_name, m_dot, ua_part))
+
+    if not edges:
+        return
+
+    # Factores comunes por arista. Mantienen conservativos los intercambios
+    # entre dos estancias y limitan la suma de todas las conexiones de cada nodo.
+    flow_scale = {}
+    conduction_scale = {}
+    for name, st in snapshot.items():
+        if total_mdot[name] > 0.0:
+            flow_scale[name] = min(
+                1.0,
+                0.45 * st["dry_air_kg"] / (total_mdot[name] * dt_s)
+            )
+        else:
+            flow_scale[name] = 1.0
+
+        if total_partition_ua[name] > 0.0:
+            conduction_scale[name] = min(
+                1.0,
+                0.45 * st["air_capacity"] /
+                (total_partition_ua[name] * dt_s)
+            )
+        else:
+            conduction_scale[name] = 1.0
+
+    delta_w = {name: 0.0 for name in states}
+    delta_t = {name: 0.0 for name in states}
+
+    for a_name, b_name, m_dot, ua_part in edges:
+        a = snapshot[a_name]
+        b = snapshot[b_name]
+
+        # Intercambio de vapor. La capacidad efectiva incluye el buffer
+        # higroscópico: el agua transferida sale de un nodo y entra en el otro.
+        if m_dot > 0.0:
+            scale = min(flow_scale[a_name], flow_scale[b_name])
+            m_dot_eff = m_dot * scale
+            buffer_a = max(
+                1.0, float(room_map[a_name].get("hygroscopic_buffer_factor") or 1.0)
+            )
+            buffer_b = max(
+                1.0, float(room_map[b_name].get("hygroscopic_buffer_factor") or 1.0)
+            )
+            moisture_capacity_a = a["dry_air_kg"] * buffer_a
+            moisture_capacity_b = b["dry_air_kg"] * buffer_b
+
+            transferred_water_kg = (
+                m_dot_eff * dt_s * (b["w"] - a["w"])
+            )
+            delta_w[a_name] += transferred_water_kg / moisture_capacity_a
+            delta_w[b_name] -= transferred_water_kg / moisture_capacity_b
+
+            # Transporte de calor sensible asociado al aire intercambiado.
+            w_mean = 0.5 * (a["w"] + b["w"])
+            cp_moist = (
+                Psychrometrics.CP_AIR
+                + Psychrometrics.CP_VAPOUR * w_mean
+            )
+            sensible_energy_j = (
+                m_dot_eff * cp_moist * dt_s
+                * (b["temperature"] - a["temperature"])
+            )
+            delta_t[a_name] += sensible_energy_j / a["air_capacity"]
+            delta_t[b_name] -= sensible_energy_j / b["air_capacity"]
+
+        # Conducción entre tabiques: también se acumula sobre la fotografía.
+        if ua_part > 0.0:
+            scale = min(
+                conduction_scale[a_name],
+                conduction_scale[b_name]
+            )
+            energy_j = (
+                ua_part * scale * dt_s
+                * (b["temperature"] - a["temperature"])
+            )
+            delta_t[a_name] += energy_j / a["air_capacity"]
+            delta_t[b_name] -= energy_j / b["air_capacity"]
+
+    # Aplicación simultánea: ninguna conexión ve el resultado de otra.
+    for name, state in states.items():
+        state["w"] = max(0.0, snapshot[name]["w"] + delta_w[name])
+        state["temperature"] = (
+            snapshot[name]["temperature"] + delta_t[name]
+        )
+
+    # Actualizar masas de aire y capacidades una sola vez por estancia.
+    for name, state in states.items():
+        update_room_thermal_properties(room_map[name], state, pressure)
+
+def apply_condensation(state, psych, pressure):
+    """Condensación del exceso sobre saturación. Devuelve la masa condensada."""
+    w_sat = psych.saturation_humidity_ratio( state["temperature"], pressure)
+    if state["w"] <= w_sat:
+        state["condensation"] = False
+        return 0.0
+    excess = state["w"] - w_sat
+    condensate = excess * state["dry_air_kg"]
+    state["w"] = w_sat
+    state["condensate_kg"] += condensate
+    state["condensate_hour_kg"] += condensate
+    state["condensation"] = True
+    return condensate
+
+def update_dry_air_mass(state, pressure):
+    """Actualiza la masa de aire seco tras el cambio de temperatura."""
+    state["dry_air_kg"] = Psychrometrics.dry_air_mass(
+        state["volume"],
+        state["temperature"],
+        state["w"],
+        pressure
+    )
+
+def simulate_room_substep(room, state, config, weather, psych, hour, dt_s):
+    pressure = resolve_pressure_pa(config)
+    t_air = float(state["temperature"])
+    t_mass = float(state.get("mass_temperature", t_air))
+    w = max(0.0, float(state["w"]))
+    w_initial = w
+
+    tout = float(weather["temperature"])
+    rhout = float(weather["rh"])
+    wind_speed = max(0.0, float(weather.get("wind_speed_m_s", weather.get("wind_speed", 0.0))))
+    solar_ghi = max(0.0, float(weather["solar"]))
+    wout = psych.humidity_ratio(tout, rhout, pressure)
+
+    volume = float(state["volume"])
+    dry_mass = max(0.01, float(state["dry_air_kg"]))
+    buffer_factor = max(
+        1.0,
+        float(
+            room.get_param(
+                config, "hygroscopic_buffer_factor",
+                config.get("hygroscopic_buffer_factor", 2.5)
+            )
+        )
+    )
+    effective_moisture_mass = dry_mass * buffer_factor
+
+    dt_s = float(dt_s)
+    if dt_s <= 0.0:
+        raise ValueError("El intervalo de integración debe ser positivo.")
+    dt_h = dt_s / 3600.0
+
+    c_air = max(100.0, float(state["air_capacity"]))
+    c_mass = max(1000.0, float(state["mass_capacity"]))
+    ua_int = max(
+        1.0,
+        float(state.get("ua_internal", room.internal_coupling_ua(config)))
+    )
+
+    target_temperature = float(config["target_temperature"])
+    target_rh = float(config["target_rh"])
+    target_w = psych.humidity_ratio(target_temperature, target_rh, pressure)
+
+    # 1. Equipos de la estancia
+    heater_enabled = bool(
+        room.get_param(config, "heater_enabled", False)
+    )
+    dehumidifier_enabled = bool(
+        room.get_param(config, "dehumidifier_enabled", False)
+    )
+    heater_kw = max(
+        0.0, float(room.get_param(config, "heater_kw", 0.0))
+    )
+    heating_type = room.get_param(config, "heating_type", "butane")
+    dehumidifier_l_day = max(
+        0.0, float(room.get_param(config, "dehumidifier_l_day", 0.0))
+    )
+    dehumidifier_power_kw = max(
+        0.0, float(room.get_param(config, "dehumidifier_power_kw", 0.0))
+    )
+    dehumidifier_heat_factor = clamp(
+        float(
+            room.get_param(
+                config, "dehumidifier_heat_factor",
+                config.get("dehumidifier_heat_factor", 1.0)
+            )
+        ),
+        0.0,
+        1.0
+    )
+    cop_nominal = max(1.0, float(config.get("heat_pump_cop", 3.0)))
+    if tout < 7.0:
+        cop = max(1.3, cop_nominal * (1.0 - 0.025 * (7.0 - tout)))
+    else:
+        cop = cop_nominal
+        
+    internal_gain_w = max(
+        0.0, float(room.get_param(config, "internal_gain_w", 0.0))
+    )
+
+    # 2. Ventilación: la ventana abierta aplica su caudal físico completo.
+    # El límite solo restringe el caudal adicional de ventilación automática.
+    ventilation = state.get("_ventilation_data")
+    if not isinstance(ventilation, dict):
+        ventilation = calculate_room_ventilation(
+            room, state, config, weather, psych, pressure
+        )
+    ach_base = ventilation["ach_base"]
+    q_window = ventilation["q_window_m3_h"]
+    ach_window_used = ventilation["ach_window"]
+    ach_auto_used = ventilation["ach_auto"]
+    ach_total = ventilation["ach_total"]
+
+    # 3. Condensación superficial multisuperficie (T_si = T_in - U * R_si * ΔT)
+    surf_cond_kg, glass_cond_kg, surf_latent_w, min_t_si = (
+        room.compute_surface_condensation(
+            state, config, weather, psych, pressure, dt_s, int(hour) // 24
+        )
+    )
+    if surf_cond_kg > 0.0:
+        state["condensate_kg"] += surf_cond_kg
+        state["condensate_hour_kg"] += surf_cond_kg
+        state["glass_condensate_kg"] += glass_cond_kg
+        state["glass_condensate_hour_kg"] += glass_cond_kg
+        state["condensation"] = True
+
+    # 4. Ocupación y reparto solar
+    people = room.occupancy(config, int(weather.get("hour", hour)))
+    moisture_per_person = max(
+        0.0, float(config.get("moisture_per_person_g_h", 0.0))
+    )
+    sensible_gain_per_person = max(
+        0.0, float(config.get("sensible_gain_per_person_w", 0.0))
+    )
+
+    moisture_rate_kg_s = (people * moisture_per_person / 1000.0) / 3600.0
+    sensible_w = people * sensible_gain_per_person + internal_gain_w
+    solar_w = room.solar_gain_w(weather, config, hour, int(hour) // 24)
+
+    solar_mass_frac = clamp(
+        float(
+            room.get_param(
+                config, "solar_mass_fraction",
+                config.get("solar_mass_fraction", 0.60)
+            )
+        ),
+        0.0,
+        1.0
+    )
+    q_solar_mass = solar_w * solar_mass_frac
+    q_solar_air = solar_w * (1.0 - solar_mass_frac)
+
+    # 5. Deshumidificación (descontando lo que ya condensó en superficies frías)
+    extracted_kg = 0.0
+    dehum_minutes = 0.0
+    dehum_heat_w = 0.0
+
+    if dehumidifier_enabled and dehumidifier_l_day > 0.0:
+        w_after_surf = max(0.0, w_initial - surf_cond_kg / effective_moisture_mass)
+        rh_curr = psych.relative_humidity(t_air, w_after_surf, pressure)
+        cap_kg_h = dehumidifier_capacity_kg_h(dehumidifier_l_day, t_air, rh_curr)
+        excess_kg = max(0.0, (w_after_surf - target_w) * effective_moisture_mass)
+
+        if excess_kg > 0.0 and cap_kg_h > 0.0:
+            extracted_kg = min(excess_kg, cap_kg_h * dt_h)
+            dehum_minutes = min(dt_h * 60.0, extracted_kg / cap_kg_h * 60.0)
+            dehum_electric_kwh = dehumidifier_power_kw * dehum_minutes / 60.0
+
+            state["dehumidified_kg"] += extracted_kg
+            state["dehumidifier_minutes"] += dehum_minutes
+            state["dehumidifier_kwh"] += dehum_electric_kwh
+
+            duty_fraction = dehum_minutes / (dt_h * 60.0)
+            h_fg_local = psych.latent_heat_vaporization_j_kg(t_air)
+            electric_heat_w = dehumidifier_power_kw * 1000.0 * duty_fraction
+            latent_heat_w = (extracted_kg * h_fg_local) / dt_s
+            dehum_heat_w = (electric_heat_w + latent_heat_w) * dehumidifier_heat_factor
+
+    # 6. Balance térmico 2N con envolvente sol-aire/terreno y calor latente superficial
+    ua_env, t_env_eq, _, _, _ = room.envelope_conductance_and_equivalent_temp(
+        config, weather, int(hour) // 24
+    )
+    state["ua_envelope"] = ua_env
+    mean_w = 0.5 * (max(0.0, w_initial) + max(0.0, wout))
+    cp_moist = Psychrometrics.CP_AIR + Psychrometrics.CP_VAPOUR * mean_w
+    ua_vent = (dry_mass * ach_total / 3600.0) * cp_moist
+    ua_total = ua_env + ua_vent
+
+    t_ext_effective = (
+        (ua_env * t_env_eq + ua_vent * tout) / ua_total
+        if ua_total > 1e-9 else tout
+    )
+
+    # El calor de condensación se libera en la superficie: se reparte entre
+    # el nodo constructivo y el aire, en vez de inyectarlo todo en el aire.
+    latent_to_mass = clamp(
+        float(config.get("surface_latent_mass_fraction", 0.65)), 0.0, 1.0
+    )
+    q_air_base = sensible_w + q_solar_air + dehum_heat_w + surf_latent_w * (1.0 - latent_to_mass)
+    q_mass_base = q_solar_mass + surf_latent_w * latent_to_mass
+
+    t_air_free, _ = exact_2node_thermal_step(
+        t_air, t_mass, t_ext_effective, ua_total, ua_int, c_air, c_mass,
+        q_air_base, q_mass_base, dt_s
+    )
+
+    heater_power_w = heater_kw * 1000.0
+    heater_on_seconds = 0.0
+
+    def states_after_heater(on_seconds):
+        on_s = clamp(float(on_seconds), 0.0, dt_s)
+        off_s = dt_s - on_s
+        ta, tm = t_air, t_mass
+        if on_s > 1e-9:
+            ta, tm = exact_2node_thermal_step(
+                ta, tm, t_ext_effective, ua_total, ua_int, c_air, c_mass,
+                q_air_base + heater_power_w, q_mass_base, on_s
+            )
+        if off_s > 1e-9:
+            ta, tm = exact_2node_thermal_step(
+                ta, tm, t_ext_effective, ua_total, ua_int, c_air, c_mass,
+                q_air_base, q_mass_base, off_s
+            )
+        return ta, tm
+
+    if (
+        heater_enabled
+        and heater_power_w > 0.0
+        and t_air < target_temperature
+        and t_air_free < target_temperature
+    ):
+        ta_full, _ = states_after_heater(dt_s)
+        if ta_full <= target_temperature:
+            heater_on_seconds = dt_s
+        else:
+            low, high = 0.0, dt_s
+            for _ in range(50):
+                mid = (low + high) / 2.0
+                ta_mid, _ = states_after_heater(mid)
+                if ta_mid < target_temperature:
+                    low = mid
+                else:
+                    high = mid
+            heater_on_seconds = (low + high) / 2.0
+
+    t_air_new, t_mass_new = states_after_heater(heater_on_seconds)
+    heater_w = heater_power_w * heater_on_seconds / dt_s
+
+    # Media analítica del subpaso (evita sesgo de extremo en temperatura)
+    t_air_substep_mean = 0.5 * (t_air + t_air_new)
+    t_mass_substep_mean = 0.5 * (t_mass + t_mass_new)
+    if 1e-9 < heater_on_seconds < dt_s - 1e-9:
+        t_peak, tm_peak = states_after_heater(heater_on_seconds)
+        t_air_substep_mean = (
+            0.5 * (t_air + t_peak) * (heater_on_seconds / dt_s)
+            + 0.5 * (t_peak + t_air_new) * ((dt_s - heater_on_seconds) / dt_s)
+        )
+        t_mass_substep_mean = (
+            0.5 * (t_mass + tm_peak) * (heater_on_seconds / dt_s)
+            + 0.5 * (tm_peak + t_mass_new) * ((dt_s - heater_on_seconds) / dt_s)
+        )
+
+    # 7. Combustión de butano coherente (121.1 g/kWh_PCI y kg de gas sobre fuel_kwh)
+    combustion_g = 0.0
+    heater_kwh_th = heater_power_w * heater_on_seconds / 3600000.0
+    combustion_rate_kg_s = 0.0
+    butane_kg_step = 0.0
+
+    if heating_type == "butane" and heater_kwh_th > 0.0:
+        butane_flued = bool(room.get_param(config, "butane_flued", False))
+        if butane_flued:
+            fuel_kwh = heater_kwh_th / max(0.1, heater_efficiency(heating_type, cop))
+            combustion_g = 0.0
+        else:
+            fuel_kwh = heater_kwh_th
+            combustion_g = fuel_kwh * float(
+                config.get("combustion_moisture_g_kwh", 121.1)
+            )
+            combustion_rate_kg_s = (combustion_g / 1000.0) / dt_s
+
+        butane_kg_step = fuel_kwh / 12.8
+        heater_kwh = fuel_kwh
+    else:
+        heater_kwh = heater_energy_kwh(heater_kwh_th, heating_type, cop)
+    # 8. Balance analítico de humedad incluyendo sumidero superficial
+    total_moisture_source_kg_s = (
+        moisture_rate_kg_s
+        + combustion_rate_kg_s
+        - (extracted_kg / dt_s)
+        - (surf_cond_kg / dt_s)
+    )
+
+    if ach_total > 0.0:
+        mass_flow_vent_kg_s = dry_mass * ach_total / 3600.0
+        w_eq = wout + total_moisture_source_kg_s / mass_flow_vent_kg_s
+        decay_rate = mass_flow_vent_kg_s / effective_moisture_mass
+        decay = math.exp(-decay_rate * dt_s)
+        w = max(0.0, w_eq + (w_initial - w_eq) * decay)
+        x = decay_rate * dt_s
+        if abs(x) < 1e-8:
+            w_substep_mean = 0.5 * (w_initial + w)
+        else:
+            w_substep_mean = w_eq + (w_initial - w_eq) * (-math.expm1(-x)) / x
+        state["ventilation_m3"] += ach_total * volume * dt_h
+    else:
+        w = max(
+            0.0,
+            w_initial + (total_moisture_source_kg_s * dt_s) / effective_moisture_mass
+        )
+        w_substep_mean = 0.5 * (w_initial + w)
+
+    if ach_window_used + ach_auto_used > 0.0:
+        state["ventilation_minutes"] += dt_h * 60.0
+
+    # 9. Acumuladores finales
+    state["heater_kwh_th"] += heater_kwh_th
+    state["heater_kwh"] += heater_kwh
+    state["heater_butane_kg"] += butane_kg_step
+    if heater_on_seconds > 0.0:
+        state["heater_minutes"] += heater_on_seconds / 60.0
+
+    state["temperature"] = t_air_new
+    state["mass_temperature"] = t_mass_new
+    state["w"] = w
+    update_room_thermal_properties(room, state, pressure)
+
+    # Saturación volumétrica residual (solo si w aún excede saturación del aire)
+    air_cond = apply_condensation(state, psych, pressure)
+    if air_cond > 0.0:
+        # La condensación residual ocurre al final del subpaso; su efecto
+        # medio sobre w y T se aproxima como una corrección de medio paso.
+        w_substep_mean = max(0.0, w_substep_mean - 0.5 * air_cond / dry_mass)
+        h_fg_local = psych.latent_heat_vaporization_j_kg(t_air_new)
+        latent_air_delta_t = (air_cond * h_fg_local) / max(100.0, state["air_capacity"])
+        state["temperature"] += latent_air_delta_t
+        t_air_substep_mean += 0.5 * latent_air_delta_t
+        update_room_thermal_properties(room, state, pressure)
+
+    return {
+        "people": people,
+        "solar_ghi": solar_ghi,
+        "solar_w": solar_w,
+        "ua": ua_total,
+        "ua_envelope": ua_env,
+        "ua_vent": ua_vent,
+        "heater_w": heater_w,
+        "heater_on_w": heater_power_w if heater_on_seconds > 0.0 else 0.0,
+        "heater_kw": heater_kw,
+        "heater_on_minutes": heater_on_seconds / 60.0,
+        "dehum_heat_w": dehum_heat_w,
+        "dehum_minutes": dehum_minutes,
+        "dehum_kg": extracted_kg,
+        "combustion_g": combustion_g,
+        "ventilation_ach": ach_total,
+        "ventilation_window_ach": ach_window_used,
+        "ventilation_auto_ach": ach_auto_used,
+        "heater_kwh_th": heater_kwh_th,
+        "heating_type": heating_type,
+        "mass_temperature": t_mass_new,
+        "t_air_substep_mean": t_air_substep_mean,
+        "t_mass_substep_mean": t_mass_substep_mean,
+        "w_substep_mean": w_substep_mean,
+        "glass_condensate_kg": glass_cond_kg,
+        "min_surface_temperature": min_t_si
+    }
+
+# ---------------------------------------------------------------------------
+# RESULTADOS HORARIOS
+# ---------------------------------------------------------------------------
+
+def counter_delta(state, key):
+    """Incremento de un contador acumulado desde el inicio de la hora."""
+    base = 0.0
+    hour_base = state.get("_hour_base") or {}
+    if key in hour_base:
+        base = float(hour_base[key])
+    return max(0.0, float(state.get(key, 0.0)) - base)
+
+def room_hour_result(room, state, config, psych, weather,
+                     hour, hour_data):
+    """
+    Construye el resultado horario de una estancia incluyendo el nodo de masa
+    térmica, temperatura superficial del vidrio y condensación real en ventanas.
+
+    tin, rh y w_g_kg:
+        Estado al final de la hora.
+
+    tin_avg, rh_avg y w_g_kg_avg:
+        Condiciones medias durante los subpasos de esa hora.
+
+    wet_bulb_c:
+        Temperatura de bulbo húmedo calculada con las condiciones
+        medias horarias. Se utiliza como indicador higrotérmico
+        comparativo, no como PMV.
+
+    Los consumos, caudales y minutos son el incremento de esa hora,
+    no el total desde el inicio de la simulación. Los campos *_total
+    conservan el acumulado.
+    """
+
+    pressure = resolve_pressure_pa(config)
+
+    # Estado final de la hora
+    t = float(state["temperature"])
+    t_mass = float(state.get("mass_temperature", t))
+    w = max(0.0, float(state["w"]))
+
+    rh = psych.relative_humidity(t, w, pressure)
+    dew = psych.dew_point(t, w, pressure)
+
+    # Medias horarias (integrando la media analítica de cada subpaso)
+    samples = max(1, int(hour_data.get("samples", 1)))
+    t_avg = hour_data.get("temperature_sum", t) / samples
+    t_mass_avg = hour_data.get("mass_temperature_sum", t_mass) / samples
+    w_avg = max(0.0, hour_data.get("humidity_ratio_sum", w) / samples)
+
+    rh_avg = psych.relative_humidity(t_avg, w_avg, pressure)
+    dew_avg = psych.dew_point(t_avg, w_avg, pressure)
+    wet_bulb = psych.wet_bulb_temperature_c(t_avg, w_avg, pressure)
+
+    # Temperatura superficial interior más fría real y condensación acumulada
+    tout = float(weather["temperature"])
+    t_surface = float(state.get("min_surface_temperature", t))
+    t_glass = float(state.get("glass_temperature", t_surface))
+    cond_hour = float(state.get("condensate_hour_kg", 0.0))
+    glass_cond_hour = float(state.get("glass_condensate_hour_kg", 0.0))
+
+    return {
+        "hour": hour,
+        "weather_hour": weather.get("hour"),
+        "time": weather.get("timestamp"),
+
+        "tout": tout,
+        "rhout": float(weather["rh"]),
+
+        # Radiación global horizontal exterior.
+        "solar": float(weather["solar"]),
+
+        # Estado final.
+        "tin": t,
+        "mass_temperature": t_mass,
+        "rh": rh,
+        "w_g_kg": w * 1000.0,
+
+        # Medias horarias
+        "tin_avg": t_avg,
+        "mass_temperature_avg": t_mass_avg,
+        "rh_avg": rh_avg,
+        "w_g_kg_avg": w_avg * 1000.0,
+
+        # Indicador higrotérmico comparativo
+        "wet_bulb_c": wet_bulb,
+        "hygrothermal_index_c": wet_bulb,
+
+        # Punto de rocío y condensación superficial
+        # dew corresponde a la misma condición media que tin_avg/rh_avg;
+        # dew_final conserva el punto de rocío del estado al cierre de hora.
+        "dew": dew_avg,
+        "dew_avg": dew_avg,
+        "dew_final": dew,
+        "surface": t_surface,
+        "glass_temperature": t_glass,
+        "condensation": (t_surface <= dew) or (cond_hour > 0.0),
+
+        # Condensación efectiva (vidrios + cerramientos + aire)
+        "condensate_kg": cond_hour,
+        "condensate_total_kg": state["condensate_kg"],
+        "glass_condensate_kg": glass_cond_hour,
+        "glass_condensate_total_kg": state.get("glass_condensate_kg", 0.0),
+
+        # Deshumidificación
+        "dehum_kg": counter_delta(state, "dehumidified_kg"),
+        "dehum_kg_total": state["dehumidified_kg"],
+        "dehum_kwh": counter_delta(state, "dehumidifier_kwh"),
+        "dehum_kwh_total": state["dehumidifier_kwh"],
+        "dehum_min": counter_delta(state, "dehumidifier_minutes"),
+        "dehum_min_total": state["dehumidifier_minutes"],
+
+        # Calefacción
+        "heater_kwh": counter_delta(state, "heater_kwh"),
+        "heater_kwh_total": state["heater_kwh"],
+        "heater_kwh_th": counter_delta(state, "heater_kwh_th"),
+        "heater_kwh_th_total": state["heater_kwh_th"],
+        "heater_butane_kg": counter_delta(state, "heater_butane_kg"),
+        "heater_butane_kg_total": state["heater_butane_kg"],
+        "heat_min": counter_delta(state, "heater_minutes"),
+        "heat_min_total": state["heater_minutes"],
+
+        # Ventilación
+        "ventilation_m3": counter_delta(state, "ventilation_m3"),
+        "ventilation_m3_total": state["ventilation_m3"],
+        "vent_min": counter_delta(state, "ventilation_minutes"),
+        "vent_min_total": state["ventilation_minutes"],
+
+        # Estado físico de la estancia
+        "dry_air_kg": state["dry_air_kg"],
+        "ua": hour_data["ua"],
+        "capacity_mj_k": state["capacity"] / 1000000.0,
+        "air_capacity_mj_k": state.get("air_capacity", 0.0) / 1000000.0,
+        "mass_capacity_mj_k": state.get("mass_capacity", 0.0) / 1000000.0,
+
+        # Ganancia solar media y ocupación
+        "solar_w": hour_data["solar_w"],
+        "people": hour_data["people"]
+    }
+
+# ---------------------------------------------------------------------------
+# SIMULACION MULTIESTANCIA
+# ---------------------------------------------------------------------------
+
+def normalize_weather_row(row, timestamp=None,
+                          utc_offset_seconds=None):
+    """
+    Convierte una fila meteorológica en un diccionario normalizado.
+
+    Admite:
+        - Filas antiguas con 4 campos.
+        - Filas actuales con 6 campos.
+        - Filas nuevas con 8 campos, incluidas DNI y DHI.
+    """
+
+    if isinstance(row, dict):
+
+        return {
+            "hour": int(row.get("hour", 0)),
+            "temperature": float(row["temperature"]),
+            "rh": float(row["rh"]),
+            "solar": float(row.get("solar", 0.0)),
+            "wind_speed_m_s": float(
+                row.get("wind_speed_m_s", 0.0)
+            ),
+            "wind_direction_deg": row.get(
+                "wind_direction_deg"
+            ),
+            "dni": row.get("dni"),
+            "dhi": row.get("dhi"),
+            "timestamp": timestamp
+        }
+
+    return {
+        "hour": int(row[0]),
+        "temperature": float(row[1]),
+        "rh": float(row[2]),
+        "solar": float(row[3]),
+        "wind_speed_m_s": (
+            float(row[4]) if len(row) > 4 else 0.0
+        ),
+        "wind_direction_deg": (
+            float(row[5]) if len(row) > 5 else None
+        ),
+        "dni": (
+            None
+            if len(row) <= 6 or row[6] is None
+            else float(row[6])
+        ),
+        "dhi": (
+            None
+            if len(row) <= 7 or row[7] is None
+            else float(row[7])
+        ),
+        "timestamp": timestamp,
+        "utc_offset_seconds": utc_offset_seconds
+    }
+
+def normalize_connections(config, room_names):
+    """
+    Normaliza las conexiones.
+
+    Formato:
+    {
+        "room_a": "SALON",
+        "room_b": "COCINA",
+        "type": "open",
+        "ventilation_transfer_factor": 0.5
+    }
+    """
+    connections = []
+
+    for connection in config.get("connections", []):
+        a = connection.get("room_a")
+        b = connection.get("room_b")
+
+        if a not in room_names or b not in room_names or a == b:
+            continue
+
+        item = copy.deepcopy(connection)
+
+        item.setdefault("type", "open")
+        item.setdefault("ventilation_transfer_factor", 0.0)
+        conn_type = item.get("type", "open")
+        defaults = DOOR_DEFAULTS.get(conn_type, DOOR_DEFAULTS["open"])
+        item.setdefault("opening_factor", defaults.get("opening_factor", 1.0))
+
+        connections.append(item)
+
+    return connections
+
+import sys
+import os
+import linecache
+import functools
+from datetime import datetime
+
+def debug_calculo(func):
+    """
+    Registra los pasos de cálculo de una simulación.
+
+    El fichero se genera junto al script y contiene las líneas
+    ejecutadas, sus comentarios y las variables locales.
+
+    No modifica los resultados del motor.
+    """
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+
+        # Ubicación del script y fichero de depuración.
+        script = os.path.abspath(__file__)
+        carpeta = os.path.dirname(script)
+        ruta = os.path.join(carpeta, "debug_calculo.txt")
+
+        archivo = open(ruta, "w", encoding="utf-8")
+
+        archivo.write(
+            "DEBUG DEL MOTOR HIGROTÉRMICO\n"
+            "Inicio: {}\n\n".format(datetime.now())
+        )
+
+        # Conservamos cualquier trazador previo.
+        trazador_anterior = sys.gettrace()
+
+        def trace(frame, event, arg):
+            """
+            Registra las líneas ejecutadas dentro del script.
+            """
+
+            # No registrar funciones de otros módulos.
+            if os.path.abspath(frame.f_code.co_filename) != script:
+                return None
+
+            if event == "line":
+
+                numero = frame.f_lineno
+                funcion = frame.f_code.co_name
+
+                # Recuperar el código fuente de la línea.
+                codigo = linecache.getline(
+                    script, numero
+                ).strip()
+
+                archivo.write(
+                    "\n[{}:{}] {}\n".format(
+                        funcion, numero, codigo
+                    )
+                )
+
+                # Registrar el comentario inmediatamente anterior,
+                # cuando exista.
+                comentario = linecache.getline(
+                    script, numero - 1
+                ).strip()
+
+                if comentario.startswith("#"):
+                    archivo.write(
+                        "Comentario: {}\n".format(comentario)
+                    )
+
+                # Registrar las variables locales disponibles.
+                # Los valores corresponden al estado anterior
+                # a la ejecución de la línea indicada.
+                for nombre, valor in frame.f_locals.items():
+
+                    try:
+                        representacion = repr(valor)
+                    except Exception:
+                        representacion = "<no representable>"
+
+                    archivo.write(
+                        "    {} = {}\n".format(
+                            nombre, representacion
+                        )
+                    )
+
+            return trace
+
+        try:
+            # Activar el registro exclusivamente durante
+            # la ejecución de la simulación.
+            sys.settrace(trace)
+
+            return func(*args, **kwargs)
+
+        finally:
+            # Restaurar el estado incluso si hay una excepción.
+            sys.settrace(trazador_anterior)
+
+            archivo.write(
+                "\nFin: {}\n".format(datetime.now())
+            )
+
+            archivo.close()
+
+    return wrapper
+
+#@debug_calculo
+def simulate(config, selected_room=None, hours=24, substep_minutes=5):
+    """
+    Simula la vivienda completa, manteniendo todas las estancias
+    y sus conexiones.
+
+    selected_room:
+        None -> presenta los resultados globales.
+        int  -> presenta los resultados de la estancia por índice.
+        str  -> presenta los resultados de la estancia por nombre.
+
+    La selección NO altera el proceso físico de simulación.
+
+    Aunque se solicite una única estancia, todas las habitaciones
+    conectadas participan en la evolución de sus estados.
+
+    Devuelve:
+        results:
+            Resultados de la vista seleccionada.
+
+        global_results:
+            Resultados globales de toda la vivienda.
+
+        rooms:
+            Resultados horarios de cada estancia.
+
+        room_results:
+            Resumen final de todas las estancias.
+    """
+
+    # Toda la normalización y preparación se realiza sobre una copia privada:
+    # la configuración viva de la interfaz nunca se modifica en una simulación.
+    config = copy.deepcopy(config)
+    hours = int(hours)
+    validate_config(config, hours=hours)
+
+    psych = Psychrometrics()
+
+    rooms_cfg = [Room(r) for r in copy.deepcopy(config.get("rooms", []))]
+
+    if not rooms_cfg:
+        raise ValueError(
+            "No hay estancias configuradas."
+        )
+
+    pressure = resolve_pressure_pa(config)
+
+    # La alineación se realiza sobre una copia privada. No se debe modificar
+    # config["weather"], porque el usuario puede volver a simular con el mismo
+    # perfil y obtendría una segunda interpolación distinta.
+    raw_weather_rows = config.get("weather", [])
+    weather_rows = align_weather_midpoint(
+        copy.deepcopy(raw_weather_rows)
+    )
+
+    hours = int(hours)
+    if len(weather_rows) < min(hours, 24):
+        raise ValueError(
+            "El perfil meteorológico no contiene suficientes horas."
+        )
+
+    weather_times = config.get(
+        "weather_times",
+        []
+    )
+
+    weather_utc_offset = config.get(
+        "weather_utc_offset_seconds"
+    )
+    substep_minutes = float(substep_minutes)
+
+    if hours <= 0:
+        raise ValueError(
+            "El número de horas debe ser positivo."
+        )
+
+    if substep_minutes <= 0:
+        raise ValueError(
+            "El subpaso debe ser positivo."
+        )
+
+    # --------------------------------------------------------------
+    # 1. PREPARACIÓN DE TODAS LAS ESTANCIAS
+    # --------------------------------------------------------------
+
+    room_names_list = [
+        room["name"]
+        for room in rooms_cfg
+    ]
+
+    if len(set(room_names_list)) != len(room_names_list):
+        raise ValueError(
+            "Hay nombres de estancia duplicados."
+        )
+
+    room_map = {
+        room["name"]: room
+        for room in rooms_cfg
+    }
+
+    room_names = set(
+        room_map.keys()
+    )
+
+    # Todas las conexiones se mantienen.
+    connections = normalize_connections(
+        config,
+        room_names
+    )
+
+    # --------------------------------------------------------------
+    # 2. INICIALIZACIÓN DE ESTADOS
+    # --------------------------------------------------------------
+
+    states = {}
+
+    for room in rooms_cfg:
+
+        states[room["name"]] = create_room_state(
+            room,
+            config,
+            psych
+        )
+
+    results_by_room = {
+        room["name"]: []
+        for room in rooms_cfg
+    }
+
+    # --------------------------------------------------------------
+    # 3. RESOLUCIÓN TEMPORAL
+    # --------------------------------------------------------------
+
+    dt_s = (
+        substep_minutes * 60.0
+    )
+
+    steps_per_hour = int(
+        round(3600.0 / dt_s)
+    )
+
+    if (
+        abs(steps_per_hour * dt_s - 3600.0)
+        > 1e-6
+    ):
+        raise ValueError(
+            "El subpaso debe dividir exactamente una hora."
+        )
+
+    # --------------------------------------------------------------
+    # 4. SIMULACIÓN HORARIA
+    # --------------------------------------------------------------
+
+    for hour in range(hours):
+
+        weather_index = (
+            hour % len(weather_rows)
+        )
+
+        wx_row = weather_rows[weather_index]
+
+        timestamp = (
+            weather_times[weather_index]
+            if weather_index < len(weather_times)
+            else None
+        )
+
+        weather = normalize_weather_row(
+            wx_row,
+            timestamp,
+            weather_utc_offset
+        )
+
+        # ----------------------------------------------------------
+        # 4.1. REINICIO DE ACUMULADORES HORARIOS
+        # ----------------------------------------------------------
+
+        for state in states.values():
+
+            state["condensate_hour_kg"] = 0.0
+            state["glass_condensate_hour_kg"] = 0.0
+            state["_hour_base"] = {
+                "dehumidified_kg": state["dehumidified_kg"],
+                "dehumidifier_kwh": state["dehumidifier_kwh"],
+                "heater_kwh": state["heater_kwh"],
+                "heater_kwh_th": state["heater_kwh_th"],
+                "heater_butane_kg": state["heater_butane_kg"],
+                "ventilation_m3": state["ventilation_m3"],
+                "ventilation_minutes": state["ventilation_minutes"],
+                "dehumidifier_minutes": state["dehumidifier_minutes"],
+                "heater_minutes": state["heater_minutes"]
+            }
+
+        # Acumuladores de las variables horarias.
+        hour_data = {}
+
+        for name in states:
+            hour_data[name] = {
+                "ua": 0.0,
+                "solar_w": 0.0,
+                "people": 0,
+                "temperature_sum": 0.0,
+                "mass_temperature_sum": 0.0,
+                "humidity_ratio_sum": 0.0,
+                "samples": 0
+            }
+
+        # ----------------------------------------------------------
+        # 4.2. SUBPASOS DE CINCO MINUTOS
+        # ----------------------------------------------------------
+
+        for step in range(steps_per_hour):
+
+            # A. Caudales de las ventanas.
+            #
+            # Se calculan antes del intercambio entre estancias.
+            for room in rooms_cfg:
+                r_name = room["name"]
+                ventilation = calculate_room_ventilation(
+                    room, states[r_name], config, weather, psych, pressure
+                )
+                states[r_name]["_ventilation_data"] = ventilation
+                states[r_name]["_window_airflow"] = ventilation["q_window_m3_h"]
+                states[r_name]["_external_ventilation_m3_h"] = ventilation["external_m3_h"]
+
+            # B. Intercambio entre estancias.
+            #
+            # Se utilizan todos los estados simultáneamente.
+            exchange_air_between_rooms(
+                room_map, states, connections, pressure, dt_s, config
+            )
+
+            # C. Evolución individual de cada estancia.
+            for room in rooms_cfg:
+
+                name = room["name"]
+
+                data = simulate_room_substep(
+                    room, states[name], config, weather, psych, hour, dt_s
+                )
+
+                # Acumulación de conductancia y ganancias solares.
+                hour_data[name]["ua"] += data["ua"]
+                hour_data[name]["solar_w"] += data["solar_w"]
+                hour_data[name]["people"] = data["people"]
+
+                # Acumulación de los estados al final de cada subpaso.
+                # Se utilizará para obtener las medias horarias.
+                hour_data[name]["temperature_sum"] += data.get(
+                    "t_air_substep_mean", states[name]["temperature"]
+                )
+                
+                hour_data[name]["mass_temperature_sum"] += data.get(
+                    "t_mass_substep_mean", states[name].get("mass_temperature", states[name]["temperature"])
+                )
+
+                hour_data[name]["humidity_ratio_sum"] += data.get(
+                    "w_substep_mean", states[name]["w"]
+                )
+
+                hour_data[name]["samples"] += 1
+
+        # ----------------------------------------------------------
+        # 4.3. RESULTADOS HORARIOS DE CADA ESTANCIA
+        # ----------------------------------------------------------
+
+        for room in rooms_cfg:
+
+            name = room["name"]
+
+            hour_data[name]["ua"] /= (
+                steps_per_hour
+            )
+
+            hour_data[name]["solar_w"] /= (
+                steps_per_hour
+            )
+
+            result = room_hour_result(
+                room,
+                states[name],
+                config,
+                psych,
+                weather,
+                hour,
+                hour_data[name]
+            )
+
+            results_by_room[name].append(
+                result
+            )
+
+    # --------------------------------------------------------------
+    # 5. RESUMEN DE CADA ESTANCIA
+    # --------------------------------------------------------------
+
+    room_summary = {}
+
+    for room in rooms_cfg:
+
+        name = room["name"]
+
+        rows = results_by_room[name]
+
+        if not rows:
+            continue
+
+        last = rows[-1]
+
+        mean_ua = (
+            sum(
+                row["ua"]
+                for row in rows
+            ) / len(rows)
+        )
+
+        room_summary[name] = {
+            "tin": last["tin"],
+            "mass_temperature": last["mass_temperature"],
+            "rh": last["rh"],
+            "w_g_kg": last["w_g_kg"],
+            "wet_bulb_c": last["wet_bulb_c"],
+            "condensate_kg": sum(row.get("condensate_kg", 0.0) for row in rows),
+            "glass_condensate_kg": sum(row.get("glass_condensate_kg", 0.0) for row in rows),
+            "volume": states[name]["volume"],
+            "capacity": states[name]["capacity"],
+            "ua": mean_ua
+        }
+
+    # --------------------------------------------------------------
+    # 6. MAGNITUDES GLOBALES
+    # --------------------------------------------------------------
+
+    total_volume = sum(
+        state["volume"]
+        for state in states.values()
+    )
+
+    total_capacity = sum(
+        state["capacity"]
+        for state in states.values()
+    )
+
+    total_ua = sum(
+        room_summary[name]["ua"]
+        for name in room_summary
+    )
+
+    # --------------------------------------------------------------
+    # 7. RESULTADOS GLOBALES HORARIOS
+    # --------------------------------------------------------------
+
+    global_results = []
+
+    for index in range(hours):
+
+        total_dry_mass = 0.0
+
+        # Estados finales.
+        weighted_temperature = 0.0
+        weighted_w = 0.0
+        weighted_surface = 0.0
+
+        # Medias temporales horarias.
+        weighted_temperature_avg = 0.0
+        weighted_w_avg = 0.0
+
+        room_rows = [
+            results_by_room[name][index]
+            for name in results_by_room
+        ]
+
+        for result in room_rows:
+
+            mass = max(
+                0.01,
+                float(result.get("dry_air_kg", 0.0))
+            )
+
+            total_dry_mass += mass
+
+            weighted_temperature += (
+                result["tin"] * mass
+            )
+
+            weighted_w += (
+                result["w_g_kg"] / 1000.0 * mass
+            )
+
+            weighted_surface += (
+                result.get("surface", result["tin"])
+                * mass
+            )
+
+            weighted_temperature_avg += (
+                result["tin_avg"] * mass
+            )
+
+            weighted_w_avg += (
+                result["w_g_kg_avg"] / 1000.0 * mass
+            )
+            
+        total_mass_cap = sum(max(0.001, float(r.get("mass_capacity_mj_k", 0.0))) for r in room_rows)
+        mean_mass_t = sum(
+            r.get("mass_temperature", r["tin"]) * max(0.001, float(r.get("mass_capacity_mj_k", 0.0)))
+            for r in room_rows
+        ) / total_mass_cap
+        mean_mass_t_avg = sum(
+            r.get("mass_temperature_avg", r["tin_avg"]) * max(0.001, float(r.get("mass_capacity_mj_k", 0.0)))
+            for r in room_rows
+        ) / total_mass_cap
+
+        mean_t = (
+            weighted_temperature
+            / max(0.01, total_dry_mass)
+        )
+
+        mean_w = (
+            weighted_w
+            / max(0.01, total_dry_mass)
+        )
+
+        mean_surface = (
+            weighted_surface
+            / max(0.01, total_dry_mass)
+        )
+
+        mean_t_avg = (
+            weighted_temperature_avg
+            / max(0.01, total_dry_mass)
+        )
+
+        mean_w_avg = (
+            weighted_w_avg
+            / max(0.01, total_dry_mass)
+        )
+
+        mean_rh = psych.relative_humidity(
+            mean_t,
+            mean_w,
+            pressure
+        )
+
+        mean_rh_avg = psych.relative_humidity(
+            mean_t_avg,
+            mean_w_avg,
+            pressure
+        )
+
+        mean_dew = psych.dew_point(
+            mean_t,
+            mean_w,
+            pressure
+        )
+        mean_dew_avg = psych.dew_point(
+            mean_t_avg,
+            mean_w_avg,
+            pressure
+        )
+
+        mean_wet_bulb = psych.wet_bulb_temperature_c(
+            mean_t_avg,
+            mean_w_avg,
+            pressure
+        )
+
+        def sum_key(key):
+            return sum(
+                row.get(key, 0.0)
+                for row in room_rows
+            )
+
+        global_results.append({
+
+            "hour": index,
+            "weather_hour": room_rows[0].get("weather_hour"),
+            "time": room_rows[0].get("time"),
+
+            # Estado final global.
+            "tin": mean_t,
+            "rh": mean_rh,
+            "w_g_kg": mean_w * 1000.0,
+
+            # Medias horarias globales.
+            "tin_avg": mean_t_avg,
+            "rh_avg": mean_rh_avg,
+            "w_g_kg_avg": mean_w_avg * 1000.0,
+
+            # Indicador higrotérmico.
+            "wet_bulb_c": mean_wet_bulb,
+            "hygrothermal_index_c": mean_wet_bulb,
+
+            "dew": mean_dew_avg,
+            "dew_avg": mean_dew_avg,
+            "dew_final": mean_dew,
+            "surface": mean_surface,
+
+            "condensation": any(
+                row.get("condensation", False)
+                for row in room_rows
+            ),
+
+            "tout": room_rows[0]["tout"],
+            "rhout": room_rows[0]["rhout"],
+            "solar": room_rows[0]["solar"],
+
+            # Magnitudes agregadas de las estancias.
+            "solar_w": sum_key("solar_w"),
+            "ua": sum_key("ua"),
+
+            "condensate_kg": sum_key("condensate_kg"),
+
+            "dehum_kg": sum_key("dehum_kg"),
+            "dehum_kwh": sum_key("dehum_kwh"),
+
+            "heater_kwh": sum_key("heater_kwh"),
+            "heater_kwh_th": sum_key("heater_kwh_th"),
+            "heater_butane_kg": sum_key("heater_butane_kg"),
+
+            "ventilation_m3": sum_key("ventilation_m3"),
+            "vent_min": sum_key("vent_min"),
+
+            "dehum_min": sum_key("dehum_min"),
+            "heat_min": sum_key("heat_min"),
+            "mass_temperature": mean_mass_t,
+            "mass_temperature_avg": mean_mass_t_avg,
+            "glass_condensate_kg": sum_key("glass_condensate_kg")
+        })
+
+    # --------------------------------------------------------------
+    # 8. RESULTADO COMPLETO
+    # --------------------------------------------------------------
+
+    full_result = {
+        "room": "TODA LA VIVIENDA",
+
+        "results": global_results,
+        "global_results": global_results,
+
+        "rooms": results_by_room,
+        "room_results": room_summary,
+
+        "room_order": room_names_list,
+
+        "ua": total_ua,
+        "volume": total_volume,
+        "capacity": total_capacity
+    }
+
+    # La selección se aplica exclusivamente a la vista de resultados.
+    return select_simulation_view(
+        full_result,
+        selected_room
+    )
+
+def select_simulation_view(simulation_result, selected_room=None):
+    """
+    Genera una vista de resultados a partir de una simulación completa.
+
+    No ejecuta cálculos físicos ni modifica los resultados almacenados.
+
+    selected_room:
+        None -> vista global.
+        int  -> índice de la estancia.
+        str  -> nombre de la estancia.
+    """
+
+    view = dict(simulation_result)
+
+    if (
+        selected_room is None
+        or selected_room == "TODA LA VIVIENDA"
+    ):
+
+        view["room"] = "TODA LA VIVIENDA"
+
+        view["results"] = (
+            simulation_result["global_results"]
+        )
+
+        view["selected_room"] = None
+
+        return view
+
+    room_order = simulation_result["room_order"]
+
+    if isinstance(selected_room, int):
+
+        if not 0 <= selected_room < len(room_order):
+            raise ValueError(
+                "Índice de estancia no válido."
+            )
+
+        room_name = room_order[selected_room]
+
+    elif isinstance(selected_room, str):
+
+        room_name = selected_room
+
+        if room_name not in simulation_result["rooms"]:
+            raise ValueError(
+                "La estancia seleccionada no existe."
+            )
+
+    else:
+
+        raise ValueError(
+            "Selección de estancia no válida."
+        )
+
+    view["room"] = room_name
+
+    view["results"] = (
+        simulation_result["rooms"][room_name]
+    )
+
+    view["selected_room"] = room_name
+
+    room_summary = (
+        simulation_result["room_results"][room_name]
+    )
+
+    view["ua"] = room_summary["ua"]
+    view["volume"] = room_summary["volume"]
+    view["capacity"] = room_summary["capacity"]
+
+    return view
+
+# ---------------------------------------------------------------------------
+# CONFIGURACION Y VALIDACION
+# ---------------------------------------------------------------------------
+
+def _ensure_room_defaults(rooms):
+    """
+    Completa los parámetros predeterminados de las estancias.
+
+    La disponibilidad de los equipos se establece en False cuando
+    no está especificada expresamente en el JSON.
+
+    Los valores explícitos existentes se conservan.
+    """
+
+    for room in rooms:
+
+        room.setdefault(
+            "windows_open",
+            False
+        )
+
+        room.setdefault(
+            "window_airflow_m3_h",
+            None
+        )
+
+        room.setdefault(
+            "window_discharge_coefficient",
+            0.60
+        )
+
+        # La ausencia de equipo no equivale a equipo instalado.
+        room.setdefault(
+            "heater_enabled",
+            False
+        )
+
+        room.setdefault(
+            "dehumidifier_enabled",
+            False
+        )
+
+        # Valores técnicos de referencia.
+        # Solo se utilizan si el equipo correspondiente está habilitado.
+        room.setdefault(
+            "heater_kw",
+            0.0
+        )
+
+        room.setdefault(
+            "dehumidifier_l_day",
+            0.0
+        )
+
+        room.setdefault(
+            "dehumidifier_power_kw",
+            0.0
+        )
+
+        room.setdefault(
+            "heating_type",
+            "butane"
+        )
+
+        room.setdefault(
+            "window_groups",
+            []
+        )
+        room.setdefault("hygroscopic_buffer_factor", None)
+        room.setdefault("internal_coupling_w_m2k", None)
+        room.setdefault("solar_mass_fraction", None)
+        room.setdefault("floor_against_ground", True)
+        room.setdefault("floor_ground_u", None)
+        room.setdefault("wall_orientation", "AVERAGE")
+        room.setdefault("roof_tilt_deg", 0.0)
+        room.setdefault("roof_azimuth_deg", 180.0)
+        room.setdefault("wall_groups", [])
+        room.setdefault("butane_flued", None)
+        room.setdefault("window_open_ratio", 0.5)
+        room.setdefault("window_open_height", 1.2)
+        room.setdefault("window_ventilation_mode", "single_sided")
+
+def load_config(path=CONFIG_FILE):
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        merged = copy.deepcopy(DEFAULT_CONFIG)
+        merged.update(data)
+        merged.setdefault("connections", [])
+        _ensure_room_defaults(merged.get("rooms") or [])
+        return merged
+
+    merged = copy.deepcopy(DEFAULT_CONFIG)
+    _ensure_room_defaults(merged["rooms"])
+    return merged
+
+def save_config(config, path=CONFIG_FILE):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(config, f, ensure_ascii=False, indent=2)
+
+def validate_config(config, hours=None):
+    """Valida parámetros físicos y el número de horas requerido por la simulación."""
+    positive = (
+        "pressure_pa",
+        "thermal_mass_j_m2k"
+    )
+
+    for key in positive:
+        if float(config[key]) <= 0:
+            raise ValueError(
+                "El parámetro %s debe ser positivo." % key
+            )
+
+    if not 0 < float(config["target_rh"]) <= 100:
+        raise ValueError(
+            "La HR objetivo debe estar entre 0 y 100."
+        )
+
+    if not 0 <= float(config.get("initial_rh", 0)) <= 100:
+        raise ValueError(
+            "La HR inicial debe estar entre 0 y 100."
+        )
+
+    if float(config.get("heat_pump_cop", 1.0)) <= 0:
+        raise ValueError(
+            "El COP de la bomba de calor debe ser positivo."
+        )
+
+    weather = config.get("weather") or []
+    required_weather_hours = 1 if hours is None else max(1, min(24, int(hours)))
+    if len(weather) < required_weather_hours:
+        raise ValueError(
+            "El perfil meteorológico contiene %d horas; se necesitan al menos %d."
+            % (len(weather), required_weather_hours)
+        )
+
+    for i, row in enumerate(weather):
+        if not isinstance(row, (list, tuple)) or len(row) < 4:
+            raise ValueError(
+                "La hora %d del perfil exterior está incompleta." % i
+            )
+        rh = float(row[2])
+        if not 0 <= rh <= 100:
+            raise ValueError(
+                "La HR exterior de la hora %d debe estar entre 0 y 100."
+                % i
+            )
+        if float(row[3]) < 0:
+            raise ValueError(
+                "La radiación de la hora %d no puede ser negativa." % i
+            )
+        if len(row) > 4 and float(row[4]) < 0:
+            raise ValueError(
+                "El viento de la hora %d no puede ser negativo." % i
+            )
+        if len(row) > 5 and not 0 <= float(row[5]) <= 360:
+            raise ValueError(
+                "La dirección del viento de la hora %d "
+                "debe estar entre 0 y 360°." % i
+            )
+
+    if not config["rooms"]:
+        raise ValueError("Debe existir al menos una estancia.")
+
+    room_names = set()
+
+    for room in config["rooms"]:
+        name = room["name"]
+
+        if name in room_names:
+            raise ValueError(
+                "Nombre de estancia duplicado: %s" % name
+            )
+        for key in ("internal_gain_w", "dehumidifier_l_day",
+                    "dehumidifier_power_kw", "heater_kw"):
+            value = room.get(key)
+            if value is not None and float(value) < 0:
+                raise ValueError(
+                    "%s: %s no puede ser negativo." % (name, key))
+
+        if room.get("heater_enabled", False):
+            room_heater_kw = room.get("heater_kw", config.get("heater_kw", 0.0))
+            if room_heater_kw is None or float(room_heater_kw) <= 0.0:
+                raise ValueError(
+                    "%s: la calefacción está habilitada, pero su potencia no es positiva." % name
+                )
+
+        ht = room.get("heating_type")
+        if ht and ht not in ("butane", "electric", "heat_pump"):
+            raise ValueError(
+                "%s: tipo de calefacción no válido: %s" % (name, ht))
+
+        room_names.add(name)
+
+        for key in ("height", "floor_area"):
+            if float(room[key]) <= 0:
+                raise ValueError(
+                    "%s: %s debe ser positivo." % (name, key)
+                )
+
+        for key in (
+            "window_area", "wall_area", "roof_area",
+            "floor_exposed_area", "window_u", "wall_u",
+            "roof_u", "floor_u", "floor_ground_u", "air_changes_h",
+            "thermal_mass_j_m2k", "window_discharge_coefficient"
+        ):
+            value = room.get(key)
+            # None en floor_ground_u significa heredar floor_u.
+            if value not in (None, "") and float(value) < 0:
+                raise ValueError(
+                    "%s: %s no puede ser negativo." % (name, key)
+                )
+
+        custom_flow = room.get("window_airflow_m3_h")
+
+        if custom_flow is not None and float(custom_flow) < 0:
+            raise ValueError(
+                "%s: el caudal de ventana no puede ser negativo." % name
+            )
+            
+        roof_tilt = float(room.get("roof_tilt_deg", 0.0))
+        roof_azimuth = float(room.get("roof_azimuth_deg", 180.0))
+        if not 0.0 <= roof_tilt <= 90.0:
+            raise ValueError("%s: roof_tilt_deg debe estar entre 0 y 90 grados." % name)
+        if not 0.0 <= roof_azimuth <= 360.0:
+            raise ValueError("%s: roof_azimuth_deg debe estar entre 0 y 360 grados." % name)
+
+        orientation = str(room.get("wall_orientation", "AVERAGE")).strip().upper()
+        if orientation not in set(SOLAR_ORIENTATIONS) | {"AVERAGE", "MEDIA", "DESCONOCIDA"}:
+            raise ValueError("%s: orientación de muro no válida: %s" % (name, orientation))
+
+        for wall_group in room.get("wall_groups", []) or []:
+            if float(wall_group.get("area_m2", 0.0)) < 0.0 or float(wall_group.get("u_value", room.get("wall_u", 0.0))) < 0.0:
+                raise ValueError("%s: área o U de un grupo de muro no puede ser negativa." % name)
+            orient = str(wall_group.get("orientation", "AVERAGE")).strip().upper()
+            if orient not in set(SOLAR_ORIENTATIONS) | {"AVERAGE", "MEDIA", "DESCONOCIDA"}:
+                raise ValueError("%s: orientación de grupo de muro no válida: %s" % (name, orient))
+
+        h_buf = room.get("hygroscopic_buffer_factor")
+        if h_buf is not None and float(h_buf) < 1.0:
+            raise ValueError(
+                "%s: hygroscopic_buffer_factor debe ser >= 1.0." % name
+            )
+
+        h_int = room.get("internal_coupling_w_m2k")
+        if h_int is not None and float(h_int) <= 0.0:
+            raise ValueError(
+                "%s: internal_coupling_w_m2k debe ser positivo." % name
+            )
+
+        s_frac = room.get("solar_mass_fraction")
+        if s_frac is not None and not (0.0 <= float(s_frac) <= 1.0):
+            raise ValueError(
+                "%s: solar_mass_fraction debe estar entre 0 y 1." % name
+            )
+
+    for connection in config.get("connections", []):
+        a = connection.get("room_a")
+        b = connection.get("room_b")
+
+        if a not in room_names or b not in room_names:
+            raise ValueError(
+                "Una conexión hace referencia a una estancia inexistente."
+            )
+
+        if a == b:
+            raise ValueError(
+                "Una estancia no puede conectarse consigo misma."
+            )
+
+        factor = float(
+            connection.get("ventilation_transfer_factor", 0.0)
+        )
+        opening_factor = float(connection.get(
+            "opening_factor",
+            DOOR_DEFAULTS.get(connection.get("type", "open"), DOOR_DEFAULTS["open"]).get("opening_factor", 1.0)
+        ))
+
+        if not 0.0 <= factor <= 1.0:
+            raise ValueError(
+                "El factor de transferencia debe estar entre 0 y 1."
+            )
+        if not 0.0 <= opening_factor <= 1.0:
+            raise ValueError("El factor de apertura debe estar entre 0 y 1.")
+
+        if connection.get("type") == "custom":
+            flow = connection.get(
+                "airflow_m3_h", connection.get("flow_m3_h")
+            )
+            if flow is None:
+                raise ValueError(
+                    "La conexión custom entre {} y {} necesita "
+                    "un caudal.".format(a, b)
+                )
+            if float(flow) < 0:
+                raise ValueError(
+                    "El caudal de la conexión entre %s y %s "
+                    "no puede ser negativo." % (a, b)
+                )
+
+    occupancy_start = int(config.get("occupancy_start", 8))
+    occupancy_end = int(config.get("occupancy_end", 24))
+    if not 0 <= occupancy_start <= 23:
+        raise ValueError("La hora de inicio de ocupación debe estar entre 0 y 23.")
+    if not 0 <= occupancy_end <= 24:
+        raise ValueError("La hora de fin de ocupación debe estar entre 0 y 24.")
+    if occupancy_start == occupancy_end:
+        raise ValueError("La hora de inicio y fin de ocupación no pueden coincidir.")
+
+    if not 0.0 <= float(config.get("surface_latent_mass_fraction", 0.65)) <= 1.0:
+        raise ValueError("surface_latent_mass_fraction debe estar entre 0 y 1.")
+
+    if float(config.get("ventilation_max_ach", 0.0)) < 0:
+        raise ValueError(
+            "La ventilación máxima no puede ser negativa."
+        )
+
+# ---------------------------------------------------------------------------
+# CALIBRACION DEL MODELO Y SIMULACION CON ASIMILACION (actualizacion de parametross)
+# ---------------------------------------------------------------------------
+
+class AdaptiveCalibrator:
+    """
+    Motor de contraste y auto-calibración progresiva (Gemelo Digital).
+    Compara mediciones reales (T, HR) por estancia y hora contra la
+    predicción del modelo 2N-Hygro y ajusta suavemente los parámetros
+    característicos de cada habitación.
+    """
+
+    def __init__(self, config, learning_rate=0.04):
+        self.cfg = copy.deepcopy(config)
+        self.lr = clamp(float(learning_rate), 0.005, 0.20)
+        self.psych = Psychrometrics()
+
+    def _compute_residuals(self, current_cfg, observations):
+        """
+        Ejecuta una simulación sobre el horizonte de las observaciones
+        y devuelve el error medio por estancia en T (°C) y w (kg/kg),
+        comparando cada observación con la predicción de su misma frontera horaria.
+        Formato de observations:
+        [
+            {"hour": 0, "room": "SALON", "tin": 18.5, "rh": 62.0},
+            {"hour": 1, "room": "SALON", "tin": 19.1, "rh": 60.5},
+            ...
+        ]
+        """
+        if not observations:
+            return {}
+
+        max_hour = max(int(obs["hour"]) for obs in observations) + 1
+        hours_to_sim = min(max_hour, len(current_cfg.get("weather", [])))
+        if hours_to_sim <= 0:
+            return {}
+
+        # La hora de una observación identifica una frontera temporal. El
+        # calibrador debe comparar la medición con tin_pred/rh_pred guardados
+        # en esa misma frontera, no con el final de la hora siguiente.
+        sim_cfg = copy.deepcopy(current_cfg)
+        pressure = resolve_pressure_pa(sim_cfg)
+        sim_cfg["pressure_pa"] = pressure
+
+        sim_res = simulate_with_assimilation(
+            sim_cfg,
+            observations=observations,
+            selected_room=None,
+            hours=hours_to_sim,
+            substep_minutes=5,
+            auto_calibrate=False
+        )
+        rooms_sim = sim_res.get("rooms", {})
+
+        residuals = {}
+        for obs in observations:
+            r_name = obs["room"]
+            h = int(obs["hour"])
+            if r_name not in rooms_sim or h >= len(rooms_sim[r_name]):
+                continue
+
+            pred_row = rooms_sim[r_name][h]
+            if pred_row.get("tin_pred") is None or pred_row.get("rh_pred") is None:
+                continue
+
+            t_meas = float(obs["tin"])
+            rh_meas = float(obs["rh"])
+            w_meas = self.psych.humidity_ratio(t_meas, rh_meas, pressure)
+
+            t_pred = float(pred_row["tin_pred"])
+            rh_pred = float(pred_row["rh_pred"])
+            w_pred = self.psych.humidity_ratio(t_pred, rh_pred, pressure)
+
+            err_t = t_meas - t_pred
+            err_w = w_meas - w_pred
+
+            # Filtro de anomalías (ignora eventos extremos no modelados)
+            if abs(err_t) > 3.0 or abs(err_w) > 0.004:
+                continue
+
+            entry = residuals.setdefault(r_name, {"err_t": [], "err_w": [], "abs_err_t": [], "abs_err_w": []})
+            entry["err_t"].append(err_t)
+            entry["err_w"].append(err_w)
+            entry["abs_err_t"].append(abs(err_t))
+            entry["abs_err_w"].append(abs(err_w))
+
+        return residuals
+
+    def assimilate_and_update(self, observations, iterations=8):
+        """
+        Ajusta iterativamente los parámetros físicos de las estancias observadas
+        usando gradientes numéricos locales (sensibilidad física de cada parámetro).
+        """
+        report = {}
+
+        for _ in range(max(1, int(iterations))):
+            base_res = self._compute_residuals(self.cfg, observations)
+            if not base_res:
+                break
+
+            for room in self.cfg.get("rooms", []):
+                r_name = room["name"]
+                if r_name not in base_res or not base_res[r_name]["err_t"]:
+                    continue
+
+                mean_err_t = sum(base_res[r_name]["err_t"]) / len(base_res[r_name]["err_t"])
+                mean_err_w = sum(base_res[r_name]["err_w"]) / len(base_res[r_name]["err_w"])
+
+                # 1. Ajuste de infiltración base (air_changes_h) mediante balance de humedad
+                # Si w_real < w_pred (mean_err_w < 0) en invierno, entra más aire seco exterior -> subir ACH
+                pressure = resolve_pressure_pa(self.cfg)
+                w_out_avg = sum(
+                    self.psych.humidity_ratio(float(w_row[1]), float(w_row[2]), pressure)
+                    for w_row in self.cfg.get("weather", [])[:12]
+                ) / max(1, min(12, len(self.cfg.get("weather", []))))
+
+                w_in_avg = self.psych.humidity_ratio(
+                    float(self.cfg["initial_temperature"]),
+                    float(self.cfg["initial_rh"]),
+                    float(self.cfg["pressure_pa"])
+                )
+                delta_w_ext = w_in_avg - w_out_avg
+                if abs(delta_w_ext) > 0.001:
+                    ach_old = float(room.get("air_changes_h", 0.35))
+                    # Dirección física del gradiente
+                    ach_step = -self.lr * (mean_err_w / delta_w_ext) * 0.5
+                    room["air_changes_h"] = round(clamp(ach_old + ach_step, 0.05, 3.0), 4)
+
+                # 2. Ajuste de pérdidas de envolvente (wall_u) mediante balance térmico
+                t_out_avg = sum(
+                    float(w_row[1]) for w_row in self.cfg.get("weather", [])[:12]
+                ) / max(1, min(12, len(self.cfg.get("weather", []))))
+                delta_t_ext = float(self.cfg["initial_temperature"]) - t_out_avg
+
+                if abs(delta_t_ext) > 2.0 and float(room.get("wall_area", 0.0)) > 0.0:
+                    u_old = float(room.get("wall_u", 1.1))
+                    # Si la habitación está más fría de lo predicho (mean_err_t < 0), pierde más calor -> subir U
+                    u_step = -self.lr * (mean_err_t / delta_t_ext) * 0.4
+                    room["wall_u"] = round(clamp(u_old + u_step, 0.15, 4.5), 4)
+
+                # 3. Ajuste de amortiguamiento higroscópico (hygroscopic_buffer_factor)
+                # Si la amplitud de oscilación real de humedad es menor que la predicha -> subir buffer
+                rmse_w = sum(base_res[r_name]["abs_err_w"]) / len(base_res[r_name]["abs_err_w"])
+                if rmse_w > 0.0005:
+                    buf_old = float(
+                        Room(room).get_param(
+                            self.cfg, "hygroscopic_buffer_factor",
+                            self.cfg.get("hygroscopic_buffer_factor", 2.5)
+                        )
+                    )
+                    # Si el error medio es cercano a cero pero el error absoluto es alto, falta amortiguamiento
+                    if abs(mean_err_w) < 0.3 * rmse_w:
+                        buf_new = clamp(buf_old * (1.0 + self.lr * 0.5), 1.0, 6.0)
+                        room["hygroscopic_buffer_factor"] = round(buf_new, 3)
+
+                report[r_name] = {
+                    "rmse_t_c": round(sum(base_res[r_name]["abs_err_t"]) / len(base_res[r_name]["abs_err_t"]), 3),
+                    "rmse_w_g_kg": round((rmse_w * 1000.0), 3),
+                    "air_changes_h": room["air_changes_h"],
+                    "wall_u": room["wall_u"],
+                    "hygroscopic_buffer_factor": room.get("hygroscopic_buffer_factor")
+                }
+
+        return self.cfg, report
+
+def load_observations_csv(path):
+    """
+    Lee un archivo CSV con mediciones reales por hora y estancia,
+    incluyendo estado real de equipos, ocupación y clima exterior.
+    """
+    import csv
+    observations = []
+    with open(path, "r", encoding="utf-8-sig") as f:
+        sample = f.read(2048)
+        f.seek(0)
+        delimiter = ";" if sample.count(";") >= sample.count(",") else ","
+        reader = csv.DictReader(f, delimiter=delimiter)
+
+        for row in reader:
+            if not row or not row.get("room") or not row.get("tin") or not row.get("rh"):
+                continue
+
+            raw_h = str(row.get("hour", "0")).strip()
+            if "T" in raw_h or ":" in raw_h:
+                # Extrae la hora del día si viene en formato timestamp
+                hour_val = int(raw_h.split("T")[-1].split(":")[0])
+            else:
+                hour_val = int(float(raw_h.replace(",", ".")))
+
+            def parse_opt_float(key):
+                val = str(row.get(key, "")).strip().replace(",", ".")
+                return float(val) if val != "" else None
+
+            def parse_opt_bool(key):
+                val = str(row.get(key, "")).strip().lower()
+                if val in ("1", "true", "si", "sí", "yes", "on"):
+                    return True
+                if val in ("0", "false", "no", "off"):
+                    return False
+                return None
+
+            observations.append({
+                "hour": hour_val,
+                "room": str(row["room"]).strip(),
+                "tin": float(str(row["tin"]).replace(",", ".")),
+                "rh": float(str(row["rh"]).replace(",", ".")),
+                "heater_on": parse_opt_bool("heater_on"),
+                "heater_kw": parse_opt_float("heater_kw"),
+                "dehum_on": parse_opt_bool("dehum_on"),
+                "dehum_l_day": parse_opt_float("dehum_l_day"),
+                "windows_open": parse_opt_bool("windows_open"),
+                "window_airflow_m3_h": parse_opt_float("window_airflow_m3_h"),
+                "people": parse_opt_float("people"),
+                "tout": parse_opt_float("tout"),
+                "rhout": parse_opt_float("rhout"),
+                "solar": parse_opt_float("solar"),
+                "wind": parse_opt_float("wind")
+            })
+
+    return observations
+
+def _apply_hourly_overrides(sim_cfg, hour_idx, obs_at_hour):
+    """
+    Aplica a una copia de la configuración las condiciones reales medidas
+    en esa hora (equipos encendidos/apagados, ventanas, ocupación y clima).
+    """
+    step_cfg = copy.deepcopy(sim_cfg)
+
+    # 1. Actualizar clima exterior de esa hora si el usuario aportó datos reales
+    if 0 <= hour_idx < len(step_cfg.get("weather", [])):
+        w_row = list(step_cfg["weather"][hour_idx])
+        for obs in obs_at_hour:
+            if obs.get("tout") is not None:
+                w_row[1] = obs["tout"]
+            if obs.get("rhout") is not None:
+                w_row[2] = obs["rhout"]
+            if obs.get("solar") is not None:
+                w_row[3] = obs["solar"]
+            if obs.get("wind") is not None and len(w_row) > 4:
+                w_row[4] = obs["wind"]
+        step_cfg["weather"][hour_idx] = w_row
+
+    # 2. Actualizar estado de equipos, ventanas y ocupación por estancia en esa hora
+    obs_by_room = {o["room"]: o for o in obs_at_hour}
+    for room in step_cfg.get("rooms", []):
+        r_obs = obs_by_room.get(room["name"])
+        if not r_obs:
+            continue
+
+        if r_obs.get("heater_on") is not None:
+            room["heater_enabled"] = bool(r_obs["heater_on"])
+            if room["heater_enabled"] and r_obs.get("heater_kw") is not None:
+                room["heater_kw"] = float(r_obs["heater_kw"])
+            elif room["heater_enabled"] and float(room.get("heater_kw", 0.0)) <= 0.0:
+                room["heater_kw"] = float(step_cfg.get("heater_kw", 2.0))
+
+        if r_obs.get("dehum_on") is not None:
+            room["dehumidifier_enabled"] = bool(r_obs["dehum_on"])
+            if room["dehumidifier_enabled"] and r_obs.get("dehum_l_day") is not None:
+                room["dehumidifier_l_day"] = float(r_obs["dehum_l_day"])
+
+        if r_obs.get("windows_open") is not None:
+            room["windows_open"] = bool(r_obs["windows_open"])
+        if r_obs.get("window_airflow_m3_h") is not None:
+            room["window_airflow_m3_h"] = float(r_obs["window_airflow_m3_h"])
+
+        if r_obs.get("people") is not None:
+            room["people"] = int(round(r_obs["people"]))
+            # Fuerza ocupación activa durante esa hora observada
+            step_cfg["occupancy_start"] = 0
+            step_cfg["occupancy_end"] = 23
+
+    return step_cfg
+
+
+def build_result_from_room_records(config, hourly_records, states, hours,
+                                   psych, pressure):
+    """Agrega los resultados asimilados de las estancias sin simular de nuevo."""
+    room_order = list(hourly_records.keys())
+    room_summary = {}
+
+    total_volume = sum(float(states[name]["volume"]) for name in room_order)
+    total_capacity = sum(float(states[name]["capacity"]) for name in room_order)
+
+    for name in room_order:
+        rows = hourly_records[name]
+        if not rows:
+            continue
+        last = rows[-1]
+        room_summary[name] = {
+            "tin": last["tin"],
+            "mass_temperature": last.get("mass_temperature", last["tin"]),
+            "rh": last["rh"],
+            "w_g_kg": last["w_g_kg"],
+            "wet_bulb_c": last.get("wet_bulb_c", last["tin"]),
+            "condensate_kg": sum(r.get("condensate_kg", 0.0) for r in rows),
+            "glass_condensate_kg": sum(r.get("glass_condensate_kg", 0.0) for r in rows),
+            "volume": float(states[name]["volume"]),
+            "capacity": float(states[name]["capacity"]),
+            "ua": sum(r.get("ua", 0.0) for r in rows) / len(rows)
+        }
+
+    global_results = []
+    for index in range(int(hours)):
+        room_rows = [hourly_records[name][index] for name in room_order
+                     if index < len(hourly_records[name])]
+        if not room_rows:
+            continue
+
+        masses = [max(0.01, float(r.get("dry_air_kg", 0.0)))
+                  for r in room_rows]
+        total_dry_mass = sum(masses)
+
+        def weighted(key, fallback="tin"):
+            return sum(
+                float(row.get(key, row.get(fallback, 0.0))) * mass
+                for row, mass in zip(room_rows, masses)
+            ) / max(0.01, total_dry_mass)
+
+        total_mass_capacity = sum(
+            max(0.001, float(r.get("mass_capacity_mj_k", 0.0)))
+            for r in room_rows
+        )
+        mean_mass_t = sum(
+            float(r.get("mass_temperature", r["tin"]))
+            * max(0.001, float(r.get("mass_capacity_mj_k", 0.0)))
+            for r in room_rows
+        ) / total_mass_capacity
+        mean_mass_t_avg = sum(
+            float(r.get("mass_temperature_avg", r.get("tin_avg", r["tin"])))
+            * max(0.001, float(r.get("mass_capacity_mj_k", 0.0)))
+            for r in room_rows
+        ) / total_mass_capacity
+
+        mean_t = weighted("tin")
+        mean_w = weighted("w_g_kg") / 1000.0
+        mean_t_avg = weighted("tin_avg")
+        mean_w_avg = weighted("w_g_kg_avg") / 1000.0
+        mean_surface = weighted("surface")
+        mean_rh = psych.relative_humidity(mean_t, mean_w, pressure)
+        mean_rh_avg = psych.relative_humidity(mean_t_avg, mean_w_avg, pressure)
+        mean_dew = psych.dew_point(mean_t, mean_w, pressure)
+        mean_wet_bulb = psych.wet_bulb_temperature_c(
+            mean_t_avg, mean_w_avg, pressure
+        )
+
+        def sum_key(key):
+            return sum(float(row.get(key, 0.0)) for row in room_rows)
+
+        global_results.append({
+            "hour": index,
+            "time": room_rows[0].get("time"),
+            "tin": mean_t,
+            "rh": mean_rh,
+            "w_g_kg": mean_w * 1000.0,
+            "tin_avg": mean_t_avg,
+            "rh_avg": mean_rh_avg,
+            "w_g_kg_avg": mean_w_avg * 1000.0,
+            "wet_bulb_c": mean_wet_bulb,
+            "hygrothermal_index_c": mean_wet_bulb,
+            "dew": mean_dew,
+            "surface": mean_surface,
+            "condensation": any(r.get("condensation", False) for r in room_rows),
+            "tout": room_rows[0]["tout"],
+            "rhout": room_rows[0]["rhout"],
+            "solar": room_rows[0]["solar"],
+            "solar_w": sum_key("solar_w"),
+            "ua": sum_key("ua"),
+            "condensate_kg": sum_key("condensate_kg"),
+            "dehum_kg": sum_key("dehum_kg"),
+            "dehum_kwh": sum_key("dehum_kwh"),
+            "heater_kwh": sum_key("heater_kwh"),
+            "heater_kwh_th": sum_key("heater_kwh_th"),
+            "heater_butane_kg": sum_key("heater_butane_kg"),
+            "ventilation_m3": sum_key("ventilation_m3"),
+            "vent_min": sum_key("vent_min"),
+            "dehum_min": sum_key("dehum_min"),
+            "heat_min": sum_key("heat_min"),
+            "mass_temperature": mean_mass_t,
+            "mass_temperature_avg": mean_mass_t_avg,
+            "glass_condensate_kg": sum_key("glass_condensate_kg")
+        })
+
+    total_ua = sum(data["ua"] for data in room_summary.values())
+    return {
+        "room": "TODA LA VIVIENDA",
+        "results": global_results,
+        "global_results": global_results,
+        "rooms": hourly_records,
+        "room_results": room_summary,
+        "room_order": room_order,
+        "ua": total_ua,
+        "volume": total_volume,
+        "capacity": total_capacity
+    }
+
+
+def simulate_with_assimilation(config, observations=None, selected_room=None,
+                               hours=24, substep_minutes=5, auto_calibrate=True):
+    """
+    Ejecuta la simulación horaria conectada al motor de asimilación:
+    - Aplica en cada hora el estado real registrado de calefacción,
+      deshumidificador, ventanas, ocupación y clima exterior.
+    - Contrasta la predicción del modelo 2N-Hygro con la lectura real (T, HR)
+      y reajusta suavemente los parámetros físicos de cada estancia.
+    - Actualiza el estado (T_aire, T_masa, w) con la lectura real para las
+      horas siguientes.
+    """
+    if not observations:
+        return simulate(
+            config,
+            selected_room=selected_room,
+            hours=hours,
+            substep_minutes=substep_minutes
+        )
+
+    working_cfg = copy.deepcopy(config)
+    validate_config(working_cfg)
+
+    working_cfg["pressure_pa"] = resolve_pressure_pa(working_cfg)
+
+    psych = Psychrometrics()
+    pressure = float(working_cfg["pressure_pa"])
+    lr = 0.05  # Tasa de aprendizaje online por hora observada
+
+    # Agrupar observaciones por índice horario
+    obs_by_hour = {}
+    for obs in observations:
+        h = int(obs["hour"])
+        obs_by_hour.setdefault(h, []).append(obs)
+
+    # Inicializar estados de las estancias
+    rooms_map = {r["name"]: Room(r) for r in working_cfg["rooms"]}
+    states = {
+        name: create_room_state(room_obj, working_cfg, psych)
+        for name, room_obj in rooms_map.items()
+    }
+    
+    # Diagnósticos de asimilación separados de los estados predichos.
+    # Cada entrada representa la frontera temporal indicada por su hora.
+    assimilation_diagnostics = {}
+
+    # Si hay observación en hora 0, conservar la predicción inicial antes de corregirla.
+    if 0 in obs_by_hour:
+        for obs in obs_by_hour[0]:
+            r_name = obs["room"]
+            if r_name in states:
+                t_pred0 = float(states[r_name]["temperature"])
+                w_pred0 = float(states[r_name]["w"])
+                rh_pred0 = psych.relative_humidity(t_pred0, w_pred0, pressure)
+                t_m = float(obs["tin"])
+                rh_m = float(obs["rh"])
+                assimilation_diagnostics[(0, r_name)] = {
+                    "assimilation_time_hour": 0,
+                    "tin_pred": t_pred0,
+                    "tin_meas": t_m,
+                    "rh_pred": rh_pred0,
+                    "rh_meas": rh_m
+                }
+                w_m = psych.humidity_ratio(t_m, rh_m, pressure)
+                states[r_name]["temperature"] = t_m
+                states[r_name]["mass_temperature"] = t_m
+                states[r_name]["w"] = w_m
+                update_room_thermal_properties(
+                    rooms_map[r_name], states[r_name], pressure
+                )
+
+    hourly_records = {name: [] for name in states}
+    calibration_log = []
+
+    substep_minutes = float(substep_minutes)
+    if substep_minutes <= 0.0:
+        raise ValueError("El subpaso debe ser positivo.")
+    substeps_float = 60.0 / substep_minutes
+    if abs(substeps_float - round(substeps_float)) > 1e-9:
+        raise ValueError("El subpaso debe dividir exactamente una hora.")
+    substeps = int(round(substeps_float))
+    dt_s = 3600.0 / substeps
+
+    for h in range(hours):
+        obs_this_hour = obs_by_hour.get(h, [])
+        step_cfg = _apply_hourly_overrides(working_cfg, h, obs_this_hour)
+        step_rooms = {r["name"]: Room(r) for r in step_cfg["rooms"]}
+
+        # Aplica la misma alineación temporal y normalización que la simulación
+        # ordinaria. Así se conservan también las claves wind_speed_m_s y
+        # wind_direction_deg que consumen los cálculos de ventilación.
+        aligned_step_weather = align_weather_midpoint(
+            copy.deepcopy(step_cfg["weather"])
+        )
+        weather_index = h % len(aligned_step_weather)
+        w_row = aligned_step_weather[weather_index]
+        weather_times = step_cfg.get("weather_times", [])
+        timestamp = (
+            weather_times[weather_index]
+            if weather_index < len(weather_times)
+            else None
+        )
+        weather = normalize_weather_row(
+            w_row,
+            timestamp,
+            step_cfg.get("weather_utc_offset_seconds")
+        )
+        w_out = psych.humidity_ratio(
+            weather["temperature"], weather["rh"], pressure
+        )
+
+        # Reinicio de contadores horarios
+        for st in states.values():
+            st["condensate_hour_kg"] = 0.0
+            st["glass_condensate_hour_kg"] = 0.0
+            st["_hour_base"] = {
+                "dehumidified_kg": st["dehumidified_kg"],
+                "dehumidifier_kwh": st["dehumidifier_kwh"],
+                "heater_kwh": st["heater_kwh"],
+                "heater_kwh_th": st["heater_kwh_th"],
+                "heater_butane_kg": st["heater_butane_kg"],
+                "ventilation_m3": st["ventilation_m3"],
+                "ventilation_minutes": st["ventilation_minutes"],
+                "dehumidifier_minutes": st["dehumidifier_minutes"],
+                "heater_minutes": st["heater_minutes"]
+            }
+
+        hour_data = {
+            name: {
+                "ua": 0.0,
+                "solar_w": 0.0,
+                "people": 0,
+                "temperature_sum": 0.0,
+                "mass_temperature_sum": 0.0,
+                "humidity_ratio_sum": 0.0,
+                "samples": 0
+            }
+            for name in states
+        }
+
+        # Avance físico de 1 hora en subpasos
+        for _ in range(substeps):
+            for name, r_def in step_rooms.items():
+                ventilation = calculate_room_ventilation(
+                    r_def, states[name], step_cfg, weather, psych, pressure
+                )
+                states[name]["_ventilation_data"] = ventilation
+                states[name]["_window_airflow"] = ventilation["q_window_m3_h"]
+                states[name]["_external_ventilation_m3_h"] = ventilation["external_m3_h"]
+
+            exchange_air_between_rooms(
+                step_rooms,
+                states,
+                step_cfg.get("connections", []),
+                pressure,
+                dt_s,
+                step_cfg
+            )
+
+            for name, r_def in step_rooms.items():
+                sub_info = simulate_room_substep(
+                    r_def, states[name], step_cfg, weather, psych, h, dt_s
+                )
+                hour_data[name]["ua"] += sub_info["ua"] / substeps
+                hour_data[name]["solar_w"] += sub_info["solar_w"] / substeps
+                hour_data[name]["people"] = sub_info["people"]
+                hour_data[name]["temperature_sum"] += states[name]["temperature"]
+                hour_data[name]["mass_temperature_sum"] += states[name].get(
+                    "mass_temperature", states[name]["temperature"]
+                )
+                hour_data[name]["humidity_ratio_sum"] += states[name]["w"]
+                hour_data[name]["samples"] += 1
+
+        # Registrar el estado correspondiente al final de la hora h ANTES
+        # de asimilar la observación de h+1. De lo contrario se etiqueta como
+        # hora h una medición que pertenece a la hora siguiente.
+        for name, r_def in step_rooms.items():
+            hourly_records[name].append(
+                room_hour_result(
+                    r_def,
+                    states[name],
+                    step_cfg,
+                    psych,
+                    weather,
+                    h,
+                    hour_data[name]
+                )
+            )
+
+        # Asimilación y reajuste al final de la hora si existe medición en h + 1
+        next_obs_list = obs_by_hour.get(h + 1, [])
+        if auto_calibrate and next_obs_list:
+            for obs in next_obs_list:
+                r_name = obs["room"]
+                if r_name not in states:
+                    continue
+
+                st = states[r_name]
+                real_room = rooms_map[r_name]
+
+                t_pred = float(st["temperature"])
+                w_pred = float(st["w"])
+                rh_pred = psych.relative_humidity(t_pred, w_pred, pressure)
+
+                t_meas = float(obs["tin"])
+                rh_meas = float(obs["rh"])
+                w_meas = psych.humidity_ratio(
+                    t_meas, rh_meas, pressure
+                )
+                assimilation_diagnostics[(h + 1, r_name)] = {
+                    "assimilation_time_hour": h + 1,
+                    "tin_pred": t_pred,
+                    "tin_meas": t_meas,
+                    "rh_pred": rh_pred,
+                    "rh_meas": rh_meas
+                }
+
+                err_t = t_meas - t_pred
+                err_w = w_meas - w_pred
+
+                # Salvaguarda contra eventos extremos no registrados
+                if auto_calibrate and abs(err_t) <= 3.0 and abs(err_w) <= 0.004:
+                    # 1. Ajuste de infiltración base (ACH)
+                    delta_w_ext = w_pred - w_out
+                    if abs(delta_w_ext) > 0.0008:
+                        ach_old = float(real_room.get("air_changes_h", 0.35))
+                        ach_new = clamp(
+                            ach_old - lr * (err_w / delta_w_ext) * 0.4,
+                            0.05,
+                            3.0
+                        )
+                        real_room["air_changes_h"] = round(ach_new, 4)
+
+                    # 2. Ajuste de transmitancia de muros (wall_u)
+                    delta_t_ext = t_pred - weather["temperature"]
+                    if (
+                        abs(delta_t_ext) > 2.0
+                        and float(real_room.get("wall_area", 0.0)) > 0.0
+                    ):
+                        u_old = float(real_room.get("wall_u", 1.1))
+                        u_new = clamp(
+                            u_old - lr * (err_t / delta_t_ext) * 0.35,
+                            0.15,
+                            4.5
+                        )
+                        real_room["wall_u"] = round(u_new, 4)
+
+                    # 3. Ajuste de amortiguamiento higroscópico
+                    if abs(err_w) > 0.0004:
+                        buf_old = float(
+                            real_room.get_param(
+                                working_cfg,
+                                "hygroscopic_buffer_factor",
+                                working_cfg.get("hygroscopic_buffer_factor", 2.5)
+                            )
+                        )
+                        w_mean_h = (
+                            hour_data[r_name]["humidity_ratio_sum"] / substeps
+                        )
+                        dw_pred = w_pred - w_mean_h
+                        if dw_pred * err_w < 0:
+                            buf_new = clamp(
+                                buf_old * (1.0 + lr * 0.4), 1.0, 6.0
+                            )
+                            real_room["hygroscopic_buffer_factor"] = round(
+                                buf_new, 3
+                            )
+
+                    calibration_log.append({
+                        "hour": h + 1,
+                        "room": r_name,
+                        "err_t": round(err_t, 2),
+                        "err_w_g_kg": round(err_w * 1000.0, 2),
+                        "ach": real_room["air_changes_h"],
+                        "wall_u": real_room["wall_u"],
+                        "buffer": real_room.get("hygroscopic_buffer_factor")
+                    })
+
+                # Asimilación de estado (Aire, Masa térmica y Humedad)
+                st["temperature"] = t_meas
+                st["mass_temperature"] = (
+                    float(st["mass_temperature"]) + 0.25 * err_t
+                )
+                st["w"] = w_meas
+                update_room_thermal_properties(real_room, st, pressure)
+
+    # Agregar directamente la trayectoria asimilada. No ejecutar una segunda
+    # simulación independiente, que produciría resultados globales distintos
+    # de los registros por estancia.
+    base_view = build_result_from_room_records(
+        working_cfg, hourly_records, states, hours, psych, pressure
+    )
+    base_view["calibrated_config"] = working_cfg
+    base_view["calibration_log"] = calibration_log
+    return select_simulation_view(base_view, selected_room)
