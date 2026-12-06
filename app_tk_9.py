@@ -3,75 +3,44 @@
 SIMULADOR HIGROTERMICO SIMPLIFICADO DE VIVIENDA
 Interfaz Tkinter; gráficos Matplotlib opcionales.
 """
+import copy
+import hashlib
+import json
+import logging
+import os
+import sys
+import threading
 import tkinter as tk
+from datetime import date
 from tkinter import ttk, messagebox, filedialog
-from engine_9 import *
+
+from engine_9 import (
+    AdaptiveCalibrator,
+    CONFIG_FILE,
+    DOOR_DEFAULTS,
+    ROOM_FINISH_PRESETS,
+    SOLAR_ORIENTATIONS,
+    THERMAL_MASS_PRESETS,
+    U_VALUE_PRESETS,
+    fetch_open_meteo_weather,
+    load_config,
+    load_observations_csv,
+    normalize_config,
+    normalize_room,
+    weather_row_editable,
+    apply_weather_row_edit,
+    save_config,
+    select_simulation_view,
+    simulate,
+    simulate_with_assimilation,
+    validate_config,
+)
 
 APP_TITLE = "Simulador higrotérmico simplificado"
 
-THERMAL_MASS_PRESETS = {
-    "Ligera": 30000.0,
-    "Media": 60000.0,
-    "Pesada": 120000.0,
-    "Muy pesada": 200000.0
-}
-
-U_VALUE_PRESETS = {
-    "window_u": {
-        "Vidrio simple + marco convencional": 5.7,
-        "Doble vidrio convencional": 2.7,
-        "Doble vidrio bajo emisivo": 1.6,
-        "Triple vidrio aislante": 0.9
-    },
-
-    "wall_u": {
-        "Mampostería de piedra maciza gruesa": 1.6,
-        "Fábrica de ladrillo sin cámara": 1.8,
-        "Doble hoja con cámara sin aislamiento": 1.3,
-        "Doble hoja con cámara aislada": 0.65,
-        "Muro con aislamiento continuo 8-10 cm": 0.35
-    },
-
-    "roof_u": {
-        "Cubierta sin aislamiento": 1.8,
-        "Cubierta con aislamiento 5 cm": 0.65,
-        "Cubierta con aislamiento 8 cm": 0.45,
-        "Cubierta con aislamiento 12 cm": 0.30
-    },
-
-    "floor_u": {
-        "Suelo sin aislamiento": 1.5,
-        "Suelo con aislamiento 5 cm": 0.55,
-        "Suelo con aislamiento 8 cm": 0.40,
-        "Suelo con aislamiento 10 cm": 0.32
-    }
-}
-
-# La solera en contacto con el terreno puede tener una U distinta del suelo expuesto.
-U_VALUE_PRESETS["floor_ground_u"] = dict(U_VALUE_PRESETS["floor_u"])
-
-ROOM_FINISH_PRESETS = {
-    "Superficies impermeables / alicatado (Baño, Cocina)": {
-        "hygroscopic_buffer_factor": 1.15,
-        "internal_coupling_w_m2k": 8.5,
-        "solar_mass_fraction": 0.65
-    },
-    "Yeso pintado estándar sin mobiliario": {
-        "hygroscopic_buffer_factor": 1.60,
-        "internal_coupling_w_m2k": 8.0,
-        "solar_mass_fraction": 0.60
-    },
-    "Yeso pintado + mobiliario estándar (Salón, Pasillo)": {
-        "hygroscopic_buffer_factor": 2.40,
-        "internal_coupling_w_m2k": 7.8,
-        "solar_mass_fraction": 0.60
-    },
-    "Madera, textiles abundantes o revoco de arcilla/cal (Dormitorio)": {
-        "hygroscopic_buffer_factor": 3.20,
-        "internal_coupling_w_m2k": 7.2,
-        "solar_mass_fraction": 0.55
-    }
-}
+# Registro de la aplicación. Los mensajes van a consola y, si se puede,
+# al fichero de registro del usuario (ver main()).
+LOGGER = logging.getLogger("simulador_2n")
 
 PARAMETER_TIPS = {
     "pressure_pa":
@@ -179,7 +148,6 @@ class ToolTip:
     """Globo descriptivo posicionado exactamente bajo el cursor del ratón."""
 
     def __init__(self, widget, text, delay_ms=550):
-        import sys
         self.widget = widget
         self.text = text
         self.delay_ms = delay_ms
@@ -187,9 +155,6 @@ class ToolTip:
         self.popup = None
         self._last_x = 0
         self._last_y = 0
-
-        if sys.platform != "win32" and sys.platform != "darwin":
-            return
 
         widget.bind("<Enter>", self._on_enter, add="+")
         widget.bind("<Motion>", self._on_motion, add="+")
@@ -270,7 +235,7 @@ class App:
     def __init__(self, root):
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("1200x850")
+        self.root.geometry("1100x780")
         self.root.minsize(700, 600)
 
         self.cfg = load_config()
@@ -279,12 +244,14 @@ class App:
         self._simulation_valid = False
         self._simulation_cache_signature = None
         self._suspend_invalidation = False
+        self._connection_base = {}
+        self._simulation_thread = None
 
         self._build_ui()
         # Ajustar la ventana al escritorio de Windows.
         self._ajustar_ventana_windows()
         self._refresh_all()
-        
+
         self.observations = []
     # -----------------------------------------------------------------------
     # CONSTRUCCION GENERAL
@@ -342,7 +309,6 @@ class App:
         self._build_weather_tab()
 
     def _ajustar_ventana_windows(self):
-        import sys
         import ctypes
         from ctypes import wintypes
 
@@ -368,9 +334,13 @@ class App:
         ancho_disponible = rect.right - rect.left
         alto_disponible = rect.bottom - rect.top
 
-        # Ventana relativamente estrecha y completamente visible.
-        ancho = min(600, ancho_disponible - 40)
-        alto = min(650, alto_disponible - 60)
+        # Ventana amplia pero siempre dentro del área de trabajo. El límite
+        # inferior evita que los paneles con muchas columnas se solapen.
+        ancho = max(760, min(1100, ancho_disponible - 40))
+        alto = max(620, min(900, alto_disponible - 60))
+
+        ancho = min(ancho, ancho_disponible - 40)
+        alto = min(alto, alto_disponible - 60)
 
         x = rect.left + max(0, (ancho_disponible - ancho) // 2)
         y = rect.top + max(0, (alto_disponible - alto) // 2)
@@ -397,6 +367,30 @@ class App:
         except (TypeError, ValueError):
             return str(value)
 
+    def _sim_hours(self):
+        """Número de horas a simular, según el control de la pestaña Simulación."""
+        try:
+            value = int(float(str(self.hours_var.get()).replace(",", ".")))
+        except (AttributeError, TypeError, ValueError):
+            value = 24
+        return max(1, min(168, value))
+
+    def _sim_substep(self):
+        """Subpaso de integración en minutos (debe dividir exactamente 1 h)."""
+        try:
+            value = float(str(self.substep_var.get()).replace(",", "."))
+        except (AttributeError, TypeError, ValueError):
+            value = 5.0
+        if value <= 0 or abs((3600.0 / (value * 60.0)) - round(3600.0 / (value * 60.0))) > 1e-9:
+            raise ValueError(
+                "El subpaso debe ser un divisor exacto de una hora "
+                "(1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30 o 60 minutos)."
+            )
+        return value
+
+    def _btn_text(self):
+        return "Simular %d h" % self._sim_hours()
+
     def _normalise_config(self):
         """
         Normaliza la configuración y establece los indicadores
@@ -406,8 +400,7 @@ class App:
         indicadores se interpretan como estancias sin equipos.
         """
 
-        if "normalize_config" in globals():
-            self.cfg = normalize_config(self.cfg)
+        self.cfg = normalize_config(self.cfg)
 
         for room in self.cfg.get("rooms", []):
 
@@ -420,6 +413,70 @@ class App:
                 "dehumidifier_enabled",
                 False
             )
+
+    def _sync_general_vars(self):
+        """
+        Copia la configuración a los controles de la pestaña general.
+
+        Sin esto, tras cargar un JSON o calibrar, la pantalla seguiría
+        mostrando los valores anteriores y cualquier edición los
+        reescribiría en la configuración.
+        """
+
+        for key, var in self.general_vars.items():
+            value = self.cfg.get(key, "")
+            if key in ("occupancy_start", "occupancy_end") and value is not None:
+                var.set(str(int(value)))
+            else:
+                var.set("" if value is None else str(value))
+
+        for key, var in self.general_bool_vars.items():
+            var.set(bool(self.cfg.get(key, False)))
+
+        self.general_thermal_profile_var.set(
+            self.cfg.get("thermal_mass_profile", "Personalizado")
+        )
+
+        if hasattr(self, "hours_var") and self.cfg.get("simulation_hours"):
+            self.hours_var.set(str(int(self.cfg["simulation_hours"])))
+
+        if hasattr(self, "substep_var") and self.cfg.get("substep_minutes"):
+            self.substep_var.set(str(self.cfg["substep_minutes"]))
+
+    def _adopt_config(self, config, reset_results=True):
+        """
+        Adopta una configuración completa y sincroniza la interfaz.
+
+        Se usa al cargar un fichero, tras descargar el perfil exterior y tras
+        calibrar con datos reales. normalize_config aplica las migraciones
+        necesarias antes de tocar los controles.
+        """
+
+        self.cfg = normalize_config(config)
+
+        if not self.cfg.get("rooms"):
+            raise ValueError("La configuración no contiene estancias.")
+
+        self._current_room_index = max(
+            0,
+            min(
+                getattr(self, "_current_room_index", 0),
+                len(self.cfg["rooms"]) - 1
+            )
+        )
+
+        self._sync_general_vars()
+
+        if reset_results:
+            self.last_simulation = None
+            self.full_simulation = None
+            self._simulation_valid = False
+            self._simulation_cache_signature = None
+
+        self._refresh_all()
+        self._load_room_form()
+
+        return self.cfg
 
     def _refresh_all(self):
         self._normalise_config()
@@ -663,8 +720,10 @@ class App:
         add_group(
             "Ocupación y ganancias internas",
             [
-                ("occupancy_start", "Hora de inicio de ocupación", "float"),
-                ("occupancy_end", "Hora de fin de ocupación", "float"),
+                ("occupancy_start",
+                 "Hora de inicio de ocupación (0-23; fin inclusivo)", "float"),
+                ("occupancy_end",
+                 "Hora final de ocupación (0-23; 23 = hasta las 23:59)", "float"),
                 ("moisture_per_person_g_h", "Humedad generada por persona (g/h)", "float"),
                 ("sensible_gain_per_person_w", "Ganancia sensible por persona (W)", "float"),
                 ("internal_gain_w", "Aporte térmico medio de equipos y aparatos (W)", "float")
@@ -815,6 +874,43 @@ class App:
             text="Los parámetros generales se configuran en la pestaña correspondiente."
         ).pack(side="left", padx=12, pady=8)
 
+        # Duración y resolución temporal de la simulación.
+        time_box = ttk.LabelFrame(frame, text="Duración y paso de integración")
+        time_box.pack(fill="x", padx=8, pady=(0, 4))
+
+        ttk.Label(time_box, text="Horas a simular:").pack(side="left", padx=(8, 4), pady=6)
+
+        self.hours_var = tk.StringVar(value="24")
+        hours_control = ttk.Spinbox(
+            time_box,
+            from_=1,
+            to=168,
+            increment=1,
+            width=5,
+            textvariable=self.hours_var,
+            command=self._on_time_settings_changed,
+        )
+        hours_control.pack(side="left", padx=4, pady=6)
+        hours_control.bind("<FocusOut>", self._on_time_settings_changed)
+
+        ttk.Label(time_box, text="Subpaso (min):").pack(side="left", padx=(12, 4), pady=6)
+
+        self.substep_var = tk.StringVar(value="5")
+        substep_control = ttk.Combobox(
+            time_box,
+            textvariable=self.substep_var,
+            values=("1", "2", "3", "4", "5", "6", "10", "12", "15", "20", "30", "60"),
+            width=4,
+            state="readonly",
+        )
+        substep_control.pack(side="left", padx=4, pady=6)
+        substep_control.bind("<<ComboboxSelected>>", self._on_time_settings_changed)
+
+        ttk.Label(
+            time_box,
+            text="El perfil exterior se repite cíclicamente si dura menos que la simulación."
+        ).pack(side="left", padx=12, pady=6)
+
         # ------------------------------------------------------------------
         # BOTONERA
         # ------------------------------------------------------------------
@@ -894,6 +990,24 @@ class App:
     # -----------------------------------------------------------------------
     # PESTAÑA DE ESTANCIAS
     # -----------------------------------------------------------------------
+    def _on_time_settings_changed(self, event=None):
+        """Actualiza el botón y marca los resultados como obsoletos."""
+
+        try:
+            self._sim_hours()
+            self._sim_substep()
+        except ValueError as exc:
+            messagebox.showwarning("Duración de la simulación", str(exc))
+            return
+
+        if hasattr(self, "btn_simulate"):
+            if self._simulation_valid:
+                self.btn_simulate.configure(text=self._btn_text())
+            else:
+                self.btn_simulate.configure(text=self._btn_text() + " (pendiente)*")
+
+        self._invalidate_simulation()
+
     def _build_rooms_tab(self):
         frame = self.tab_rooms
 
@@ -1366,7 +1480,7 @@ class App:
         ).pack(side="left", padx=3)
 
         row += 1
-        
+
         # ------------------------------------------------------------------
         # EQUIPOS INSTALADOS Y CONTACTO CON TERRENO
         # ------------------------------------------------------------------
@@ -1609,14 +1723,6 @@ class App:
                     profile
                 )
 
-            # Inercia térmica.
-            mass_value = float(
-                room.get(
-                    "thermal_mass_j_m2k",
-                    100000.0
-                )
-            )
-
             mass_profile = room.get(
                 "thermal_mass_profile",
                 "Personalizada"
@@ -1681,7 +1787,7 @@ class App:
                     }
                 ]
 
-            self._refresh_win_groups_tree() 
+            self._refresh_win_groups_tree()
 
             total_area = sum(
                 float(group.get("area_m2", 0.0))
@@ -1706,7 +1812,7 @@ class App:
             )
             self.room_butane_flued_var.set(bool(room.get("butane_flued", False)))
             self.room_floor_ground_var.set(bool(room.get("floor_against_ground", True)))
-            
+
             self.room_windows_open_var.set(
                 bool(room.get("windows_open", False))
             )
@@ -1932,7 +2038,7 @@ class App:
             data["thermal_mass_profile"] = (
                 self.room_thermal_profile_var.get()
             )
-            
+
             data["butane_flued"] = bool(self.room_butane_flued_var.get())
             data["floor_against_ground"] = bool(self.room_floor_ground_var.get())
             data["wall_orientation"] = str(data.get("wall_orientation", "AVERAGE")).strip().upper() or "AVERAGE"
@@ -2221,9 +2327,16 @@ class App:
 
             # Ventanas.
             "windows_open": False,
+            "window_groups": [],
             "window_airflow_m3_h": None,
-            "window_discharge_coefficient": 0.60
+            "window_discharge_coefficient": 0.60,
+            "window_open_ratio": 0.5,
+            "window_open_height": 1.2,
+            "window_ventilation_mode": "single_sided"
         }
+
+        # El motor normaliza tipos y elimina claves heredadas.
+        new_room = normalize_room(new_room)
 
         self.cfg["rooms"].append(new_room)
 
@@ -2404,6 +2517,7 @@ class App:
         self.conn_a_var.set(conn.get("room_a", ""))
         self.conn_b_var.set(conn.get("room_b", ""))
         self.conn_type_var.set(conn.get("type", "open"))
+        self._connection_base = dict(conn)
         self.conn_factor_var.set(str(conn.get("ventilation_transfer_factor", 0.5)))
         default_opening = DOOR_DEFAULTS.get(conn.get("type", "open"), DOOR_DEFAULTS["open"]).get("opening_factor", 1.0)
         self.conn_opening_factor_var.set(str(conn.get("opening_factor", default_opening)))
@@ -2434,17 +2548,31 @@ class App:
         if ctype == "custom" and flow is None:
             raise ValueError("Debes indicar un caudal m³/h para tipo 'custom'.")
 
-        return {
+        # La geometría del hueco y la conducción del tabique no se editan en
+        # esta pestaña, pero tampoco deben perderse al guardar una conexión:
+        # se conservan los valores existentes o se toman los del tipo de puerta.
+        base = dict(getattr(self, "_connection_base", {}) or {})
+        defaults = DOOR_DEFAULTS.get(ctype, DOOR_DEFAULTS["open"])
+
+        for key, value in defaults.items():
+            base.setdefault(key, value)
+
+        base.setdefault("partition_ua_w_k", 0.0)
+
+        base.update({
             "room_a": room_a,
             "room_b": room_b,
             "type": ctype,
             "ventilation_transfer_factor": factor,
             "opening_factor": opening_factor,
             "airflow_m3_h": flow
-        }
+        })
+
+        return base
 
     def _add_connection(self):
         try:
+            self._connection_base = {}
             conn = self._parse_connection_inputs()
             self.cfg.setdefault("connections", []).append(conn)
             self._refresh_connections()
@@ -2571,15 +2699,22 @@ class App:
         if not sel:
             return
         idx = int(sel[0])
-        row = self.cfg["weather"][idx]
+        fields = weather_row_editable(self.cfg["weather"][idx])
         self.wx_selected_label.configure(text="Editando índice horario: %02d" % idx)
-        self.wx_edit_vars["temp"].set(str(row[1]))
-        self.wx_edit_vars["rh"].set(str(row[2]))
-        self.wx_edit_vars["ghi"].set(str(row[3]))
-        self.wx_edit_vars["dni"].set("" if len(row) <= 6 or row[6] is None else str(row[6]))
-        self.wx_edit_vars["dhi"].set("" if len(row) <= 7 or row[7] is None else str(row[7]))
-        self.wx_edit_vars["wind"].set(str(row[4] if len(row) > 4 else 0.0))
-        self.wx_edit_vars["dir"].set(str(row[5] if len(row) > 5 else 0.0))
+        self.wx_edit_vars["temp"].set(str(fields["temperature"]))
+        self.wx_edit_vars["rh"].set(str(fields["rh"]))
+        self.wx_edit_vars["ghi"].set(str(fields["solar"]))
+        self.wx_edit_vars["dni"].set(
+            "" if fields["dni"] is None else str(fields["dni"])
+        )
+        self.wx_edit_vars["dhi"].set(
+            "" if fields["dhi"] is None else str(fields["dhi"])
+        )
+        self.wx_edit_vars["wind"].set(str(fields["wind_speed_m_s"]))
+        self.wx_edit_vars["dir"].set(
+            "" if fields["wind_direction_deg"] is None
+            else str(fields["wind_direction_deg"])
+        )
 
     def _apply_weather_edit(self):
         sel = self.weather_tree.selection()
@@ -2588,12 +2723,12 @@ class App:
             return
         try:
             idx = int(sel[0])
-            row = self.cfg["weather"][idx]
             temp = self._to_float(self.wx_edit_vars["temp"].get())
             rh = self._to_float(self.wx_edit_vars["rh"].get())
             ghi = self._to_float(self.wx_edit_vars["ghi"].get())
             wind = self._to_float(self.wx_edit_vars["wind"].get())
-            direction = self._to_float(self.wx_edit_vars["dir"].get())
+            dir_s = self.wx_edit_vars["dir"].get().strip()
+            direction = self._to_float(dir_s) if dir_s else None
 
             dni_s = self.wx_edit_vars["dni"].get().strip()
             dhi_s = self.wx_edit_vars["dhi"].get().strip()
@@ -2604,10 +2739,25 @@ class App:
                 raise ValueError("La HR debe estar entre 0 y 100 %.")
             if ghi < 0 or wind < 0 or (dni is not None and dni < 0) or (dhi is not None and dhi < 0):
                 raise ValueError("La radiación y el viento no pueden ser negativos.")
-            if not 0 <= direction <= 360:
+            if direction is not None and not 0 <= direction <= 360:
                 raise ValueError("La dirección debe estar entre 0 y 360°.")
+            if temp < -80 or temp > 60:
+                raise ValueError(
+                    "La temperatura exterior debe estar entre -80 y 60 °C."
+                )
 
-            self.cfg["weather"][idx] = [int(row[0]), temp, rh, ghi, wind, direction, dni, dhi]
+            # Se actualizan solo los campos editados y se conserva el formato
+            # original de la fila (lista o diccionario).
+            self.cfg["weather"][idx] = apply_weather_row_edit(
+                self.cfg["weather"][idx],
+                temperature=temp,
+                rh=rh,
+                solar=ghi,
+                wind_speed_m_s=wind,
+                wind_direction_deg=direction,
+                dni=dni,
+                dhi=dhi
+            )
             self._invalidate_simulation()
             self._refresh_weather()
         except Exception as exc:
@@ -2622,22 +2772,12 @@ class App:
 
         for idx, row in enumerate(rows):
 
+            fields = weather_row_editable(row)
+
             if idx < len(timestamps):
                 time_label = str(timestamps[idx])
             else:
-                time_label = "%02d:00" % int(row[0])
-
-            dni = (
-                row[6]
-                if len(row) > 6 and row[6] is not None
-                else ""
-            )
-
-            dhi = (
-                row[7]
-                if len(row) > 7 and row[7] is not None
-                else ""
-            )
+                time_label = "%02d:00" % int(fields["hour"] % 24)
 
             self.weather_tree.insert(
                 "",
@@ -2645,13 +2785,14 @@ class App:
                 iid=str(idx),
                 values=(
                     time_label,
-                    row[1],
-                    row[2],
-                    row[3],
-                    dni,
-                    dhi,
-                    row[4] if len(row) > 4 else 0.0,
-                    row[5] if len(row) > 5 else 0.0
+                    fields["temperature"],
+                    fields["rh"],
+                    fields["solar"],
+                    "" if fields["dni"] is None else fields["dni"],
+                    "" if fields["dhi"] is None else fields["dhi"],
+                    fields["wind_speed_m_s"],
+                    "" if fields["wind_direction_deg"] is None
+                    else fields["wind_direction_deg"]
                 )
             )
 
@@ -2679,11 +2820,9 @@ class App:
                     self.cfg["weather_times"][0][:10]
                 )
 
-            # Actualiza el control de fecha de la configuración general.
-            if "solar_date" in self.general_vars:
-                self.general_vars["solar_date"].set(
-                    self.cfg["solar_date"]
-                )
+            # La descarga puede aportar zona horaria y fecha: se sincronizan
+            # todos los controles generales, no solo la fecha.
+            self._sync_general_vars()
 
             self._invalidate_simulation()
             self._refresh_weather()
@@ -2768,16 +2907,34 @@ class App:
 
         self.cfg["thermal_mass_profile"] = profile
 
+        # Duración y paso se guardan con la configuración para que el fichero
+        # reproduzca exactamente la simulación que se ve en pantalla.
+        if hasattr(self, "hours_var"):
+            self.cfg["simulation_hours"] = self._sim_hours()
+
+        if hasattr(self, "substep_var"):
+            self.cfg["substep_minutes"] = self._sim_substep()
+
         if self.cfg != before:
             self._invalidate_simulation()
 
-        # Inicio: 0..23. Fin exclusivo: 0..24 (24 = medianoche).
-        if not 0 <= int(self.cfg["occupancy_start"]) <= 23:
-            raise ValueError("La hora de inicio de ocupación debe estar entre 0 y 23.")
-        if not 0 <= int(self.cfg["occupancy_end"]) <= 24:
-            raise ValueError("La hora de fin de ocupación debe estar entre 0 y 24.")
-        if int(self.cfg["occupancy_start"]) == int(self.cfg["occupancy_end"]):
-            raise ValueError("La hora de inicio y fin de ocupación no pueden coincidir.")
+        # Convención horaria 0-23 con hora final inclusiva. La hora 23 abarca
+        # de 23:00 a 23:59:59, así que el día completo es 0-23: no existe la
+        # hora 24. Si el inicio es mayor que el fin, el horario cruza la
+        # medianoche; si coinciden, la ocupación dura una sola hora.
+        start_hour = self._to_int(self.cfg["occupancy_start"])
+        end_hour = self._to_int(self.cfg["occupancy_end"])
+
+        for label, hour_value in (
+            ("inicio", start_hour),
+            ("fin", end_hour),
+        ):
+            if not 0 <= hour_value <= 23:
+                raise ValueError(
+                    "La hora de %s de ocupación debe estar entre 0 y 23 "
+                    "(la hora 23 incluye hasta las 23:59:59; no se usa la hora 24)."
+                    % label
+                )
 
         if self.cfg["solar_date"]:
             date.fromisoformat(
@@ -2789,35 +2946,87 @@ class App:
     # -----------------------------------------------------------------------
 
     def _run(self):
-        import time
+        """
+        Lanza la simulación en un hilo de trabajo.
+
+        El cálculo no bloquea la interfaz: la ventana sigue respondiendo,
+        se muestra el estado de avance y el resultado se presenta en el
+        hilo principal mediante after(), que es el único que puede tocar
+        los widgets de Tkinter.
+        """
+
+        if getattr(self, "_simulation_thread", None) is not None:
+            messagebox.showinfo(
+                "Simulación en curso",
+                "Ya hay una simulación ejecutándose."
+            )
+            return
+
         try:
-            t0 = time.perf_counter()
-            if not self._ensure_simulation():
-                return
-
-            t1 = time.perf_counter()
-
-            self._show_results(
-                self.last_simulation
-            )
-
-            t2 = time.perf_counter()
-
-            self._plot(
-                self.last_simulation
-            )
-
-            t3 = time.perf_counter()
-
-            print("Simulación: {:.3f} s".format(t1 - t0))
-            print("Texto: {:.3f} s".format(t2 - t1))
-            print("Gráfico: {:.3f} s".format(t3 - t2))
-
+            self._collect_main_fields()
+            validate_config(self.cfg)
+            hours = self._sim_hours()
+            substep = self._sim_substep()
         except Exception as exc:
-            messagebox.showerror(
-                "Error de simulación",
-                str(exc)
+            messagebox.showerror("Error de simulación", str(exc))
+            return
+
+        self.btn_simulate.configure(
+            text="Calculando %d h..." % hours,
+            state="disabled",
+            bg="#6b7280",
+            activebackground="#4b5563"
+        )
+
+        def worker():
+            try:
+                result = self._compute_simulation(hours, substep)
+            except Exception as exc:  # se informa en el hilo principal
+                # exc se captura como argumento por defecto: la variable de
+                # except se libera al salir del bloque y el lambda se ejecuta
+                # después, en el hilo principal.
+                self.root.after(
+                    0,
+                    lambda error=exc: self._finish_simulation(None, error)
+                )
+                return
+            self.root.after(
+                0,
+                lambda computed=result: self._finish_simulation(computed, None)
             )
+
+        self._simulation_thread = threading.Thread(
+            target=worker,
+            name="simulacion",
+            daemon=True
+        )
+        self._simulation_thread.start()
+
+    def _finish_simulation(self, result, error):
+        """Cierra el hilo de cálculo y presenta los resultados (hilo principal)."""
+
+        self._simulation_thread = None
+        self.btn_simulate.configure(state="normal")
+
+        if error is not None:
+            self.btn_simulate.configure(
+                text=self._btn_text(),
+                bg="#2e7d32",
+                activebackground="#1b5e20"
+            )
+            LOGGER.exception("Fallo durante la simulación", exc_info=error)
+            messagebox.showerror("Error de simulación", str(error))
+            return
+
+        try:
+            self._show_results(self.last_simulation)
+            self._plot(self.last_simulation)
+        except Exception as exc:
+            LOGGER.exception("Fallo al presentar los resultados")
+            messagebox.showerror("Error al mostrar resultados", str(exc))
+            return
+
+        self._mark_simulation_clean()
 
     def _invalidate_simulation(self, *args):
         """
@@ -2832,10 +3041,70 @@ class App:
         self._simulation_valid = False
         if hasattr(self, "btn_simulate"):
             self.btn_simulate.configure(
-                text="Simular 24 h (pendiente)*",
+                text=self._btn_text() + " (pendiente)*",
                 bg="#d97706",
                 activebackground="#b45309"
             )
+
+    def _compute_simulation(self, hours, substep_minutes):
+        """
+        Ejecuta el motor y devuelve la simulación completa.
+
+        No modifica ningún widget, de modo que puede llamarse desde un hilo
+        de trabajo. Solo lee self.cfg y self.observations.
+        """
+
+        import time
+
+        t_start = time.perf_counter()
+
+        if getattr(self, "observations", None):
+            simulation = simulate_with_assimilation(
+                self.cfg,
+                observations=self.observations,
+                selected_room=None,
+                hours=hours,
+                substep_minutes=substep_minutes,
+                auto_calibrate=True
+            )
+            if simulation.get("calibrated_config"):
+                self.cfg = simulation["calibrated_config"]
+        else:
+            simulation = simulate(
+                self.cfg,
+                selected_room=None,
+                hours=hours,
+                substep_minutes=substep_minutes
+            )
+
+        elapsed = time.perf_counter() - t_start
+
+        LOGGER.info(
+            "Simulación de %d h con subpaso de %g min completada en %.3f s",
+            hours,
+            substep_minutes,
+            elapsed
+        )
+
+        print("Simulación: {:.3f} s".format(elapsed))
+
+        self._simulation_cache_signature = self.simulation_signature(
+            self.cfg,
+            hours=hours,
+            substep_minutes=substep_minutes
+        )
+
+        return simulation
+
+    def _select_view(self):
+        """Selecciona la vista (vivienda completa o una estancia) a presentar."""
+
+        choice = self.room_choice.get()
+        self.last_simulation = select_simulation_view(
+            self.full_simulation,
+            None if choice == "TODA LA VIVIENDA" else choice
+        )
+        return self.last_simulation
 
     def _ensure_simulation(self, force_recalculate=True):
         """
@@ -2844,74 +3113,45 @@ class App:
         Si cambia únicamente la selección de estancia,
         reutiliza los resultados almacenados.
         """
+
         if not self._commit_room_form():
             return False
 
         self._collect_main_fields()
         validate_config(self.cfg)
 
+        hours = self._sim_hours()
+        substep = self._sim_substep()
+
         current_signature = self.simulation_signature(
-            self.cfg, hours=24, substep_minutes=5
+            self.cfg, hours=hours, substep_minutes=substep
         )
 
         need_calc = (
             self.full_simulation is None
             or (
                 force_recalculate
-                and (not self._simulation_valid or current_signature != self._simulation_cache_signature)
+                and (
+                    not self._simulation_valid
+                    or current_signature != self._simulation_cache_signature
+                )
             )
         )
+
         # Siempre simula la vivienda completa.
         if need_calc:
-            import time
-            t_start = time.perf_counter()
-            if getattr(self, "observations", None):
-                self.full_simulation = simulate_with_assimilation(
-                    self.cfg,
-                    observations=self.observations,
-                    selected_room=None,
-                    hours=24,
-                    substep_minutes=5,
-                    auto_calibrate=True
-                )
-                if "calibrated_config" in self.full_simulation:
-                    self.cfg = self.full_simulation["calibrated_config"]
-            else:
-                self.full_simulation = simulate(
-                    self.cfg,
-                    selected_room=None,
-                    hours=24,
-                    substep_minutes=5
-                )
-
-            elapsed = time.perf_counter() - t_start
-            try:
-                with open("perfil_ejecucion.txt", "a", encoding="utf-8") as f_log:
-                    f_log.write(
-                        "[%s] Simulación 24h completada en %.3f s\n"
-                        % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), elapsed)
-                    )
-            except Exception:
-                pass
-
-            self._simulation_cache_signature = self.simulation_signature(
-                self.cfg, hours=24, substep_minutes=5
-            )
+            self.full_simulation = self._compute_simulation(hours, substep)
             self._mark_simulation_clean()
 
-        # Selecciona solamente la vista que se presenta.
-        choice = self.room_choice.get()
-        selected_room = None if choice == "TODA LA VIVIENDA" else choice
-        self.last_simulation = select_simulation_view(
-            self.full_simulation, selected_room
-        )
+        self._select_view()
         return True
 
     def _mark_simulation_clean(self):
         self._simulation_valid = True
         if hasattr(self, "btn_simulate"):
             self.btn_simulate.configure(
-                text="Simular 24 h",
+                text=self._btn_text(),
+                state="normal",
                 bg="#2e7d32",
                 activebackground="#1b5e20"
             )
@@ -3000,9 +3240,23 @@ class App:
         mean_t_mass = sum(x.get("mass_temperature_avg", x.get("mass_temperature", x["tin"])) for x in rows) / len(rows)
         glass_cond_kg = sum(x.get("glass_condensate_kg", 0.0) for x in rows)
 
+        # Horas con riesgo (margen superficie-rocío <= 0) y horas con
+        # condensado real (masa medida). Son conceptos distintos.
+        risk_h = sum(
+            1 for x in rows
+            if x.get("condensation_risk", False)
+        )
         cond_h = sum(
             1 for x in rows
-            if x.get("condensation", False)
+            if x.get("condensate_kg", 0.0) > 0.0
+        )
+        worst_margin = min(
+            (
+                float(x["surface_dewpoint_margin_min"])
+                for x in rows
+                if x.get("surface_dewpoint_margin_min") is not None
+            ),
+            default=None
         )
 
         vent = sum(x.get("vent_min", 0) for x in rows)
@@ -3047,8 +3301,11 @@ class App:
             (mean_t, mean_t_mass, mean_rh) +
             "Temperatura de bulbo húmedo media: %.1f °C\n" %
             mean_wet_bulb +
-            "Horas con riesgo de condensación superficial: %d\n" %
-            cond_h +
+            "Horas con riesgo de condensación superficial: %d | "
+            "Horas con condensado: %d\n" %
+            (risk_h, cond_h) +
+            "Margen mínimo superficie-rocío: %s\n" %
+            ("sin datos" if worst_margin is None else "%.2f °C" % worst_margin) +
             "Ventilación adicional: %.0f min/día\n" % vent +
             "Deshumidificador: %.0f min/día | Agua extraída: %.2f L\n" %
             (dehum, dehum_kg) +
@@ -3063,10 +3320,21 @@ class App:
             (rows[-1]["tin"], rows[-1]["rh"])
         )
 
-        # Encabezado de las columnas de resultados horarios.
-        txt += (
-            "Hora local  T ext  T aire med. T masa med. HR med. TBH   Rocío  Superf.  "
-            "Vent  Desh  Cal  Cond.  T pred  T med  HR pred  HR med\n"
+        # Encabezado y filas comparten los mismos anchos para que las columnas
+        # queden alineadas en el panel de resultados.
+        row_format = (
+            "%-16s %5.1f  %9.1f %10.1f  %6.1f  %5.1f  %6.1f  "
+            "%9.1f  %4.0f  %4.0f  %4.0f  %5.3f  %6s %6s %7s %7s\n"
+        )
+        header_format = (
+            "%-16s %5s  %9s %10s  %6s  %5s  %6s  %9s  %4s  %4s  %4s  "
+            "%5s  %6s %6s %7s %7s\n"
+        )
+
+        txt += header_format % (
+            "Hora local", "T ext", "T aire", "T masa", "HR med", "TBH",
+            "Rocío", "T sup.mín", "Vent", "Desh", "Cal", "Cond.",
+            "T pred", "T med", "HR pred", "HR med"
         )
 
         for row in rows:
@@ -3077,27 +3345,23 @@ class App:
                 hour_label = "%02d:00" % int(row.get("weather_hour"))
             else:
                 hour_label = "%02d" % int(row.get("hour", 0))
-            txt += (
-                "%-16s %5.1f  %9.1f %10.1f  %6.1f  %5.1f  %6.1f  "
-                "%6.1f  %4.0f  %4.0f  %4.0f  %5.3f  %6s %6s %7s %7s\n"
-                % (
-                    hour_label,
-                    row.get("tout", 0),
-                    row.get("tin_avg", row.get("tin", 0)),
-                    row.get("mass_temperature_avg", row.get("mass_temperature", row.get("tin", 0))),
-                    row.get("rh_avg", row.get("rh", 0)),
-                    row.get("wet_bulb_c", 0),
-                    row.get("dew", 0),
-                    row.get("surface", 0),
-                    row.get("vent_min", 0),
-                    row.get("dehum_min", 0),
-                    row.get("heat_min", 0),
-                    row.get("condensate_kg", 0),
-                    "--" if row.get("tin_pred") is None else "%.1f" % row.get("tin_pred"),
-                    "--" if row.get("tin_meas") is None else "%.1f" % row.get("tin_meas"),
-                    "--" if row.get("rh_pred") is None else "%.1f" % row.get("rh_pred"),
-                    "--" if row.get("rh_meas") is None else "%.1f" % row.get("rh_meas")
-                )
+            txt += row_format % (
+                hour_label,
+                row.get("tout", 0),
+                row.get("tin_avg", row.get("tin", 0)),
+                row.get("mass_temperature_avg", row.get("mass_temperature", row.get("tin", 0))),
+                row.get("rh_avg", row.get("rh", 0)),
+                row.get("wet_bulb_c", 0),
+                row.get("dew", 0),
+                row.get("surface", 0),
+                row.get("vent_min", 0),
+                row.get("dehum_min", 0),
+                row.get("heat_min", 0),
+                row.get("condensate_kg", 0),
+                "--" if row.get("tin_pred") is None else "%.1f" % row.get("tin_pred"),
+                "--" if row.get("tin_meas") is None else "%.1f" % row.get("tin_meas"),
+                "--" if row.get("rh_pred") is None else "%.1f" % row.get("rh_pred"),
+                "--" if row.get("rh_meas") is None else "%.1f" % row.get("rh_meas")
             )
 
         # Información adicional por estancia, si la devuelve el motor.
@@ -3287,7 +3551,7 @@ class App:
                     numeric_value(r, "surface")
                     for r in rows
                 ],
-                label="T superf."
+                label="T superf. mín."
             )
 
             ax.set_ylabel(
@@ -3648,38 +3912,13 @@ class App:
             return
 
         try:
-            self.cfg = load_config(path)
-
             self._current_room_index = 0
 
-            # Normalización y valores predeterminados.
-            self._normalise_config()
+            self._adopt_config(load_config(path))
 
             validate_config(self.cfg)
 
-            # Actualiza los campos generales.
-            for key, var in self.general_vars.items():
-                val = self.cfg.get(key, "")
-                var.set("" if val is None else str(val))
-
-            for key, var in self.general_bool_vars.items():
-                var.set(
-                    bool(self.cfg.get(key, False))
-                )
-
-            # Sincroniza el perfil de masa térmica mostrado en pantalla.
-            self.general_thermal_profile_var.set(
-                self.cfg.get(
-                    "thermal_mass_profile",
-                    "Personalizado"
-                )
-            )
-
-            self.last_simulation = None
-            self.full_simulation = None
             self.observations = []
-            self._simulation_valid = False
-            self._simulation_cache_signature = None
 
             # Limpia los resultados anteriores.
             self.summary.delete(
@@ -3695,11 +3934,6 @@ class App:
             # Limpia las gráficas anteriores.
             for child in self.plot_frame.winfo_children():
                 child.destroy()
-
-            # Actualiza todas las pestañas.
-            self._refresh_all()
-
-            self._load_room_form()
 
             messagebox.showinfo(
                 "Configuración",
@@ -3800,18 +4034,21 @@ class App:
                 calibrated_cfg,
                 observations=obs,
                 selected_room=None,
-                hours=24,
-                substep_minutes=5,
+                hours=self._sim_hours(),
+                substep_minutes=self._sim_substep(),
                 auto_calibrate=True
             )
 
-            self.cfg = sim_res["calibrated_config"]
+            self.cfg = normalize_config(sim_res["calibrated_config"])
             self.full_simulation = sim_res
             self._simulation_cache_signature = self.simulation_signature(
-                self.cfg, hours=24, substep_minutes=5
+                self.cfg,
+                hours=self._sim_hours(),
+                substep_minutes=self._sim_substep()
             )
             self._simulation_valid = True
             self._mark_simulation_clean()
+            self._sync_general_vars()
             self._refresh_all()
 
             choice = self.room_choice.get()
@@ -3841,10 +4078,51 @@ class App:
 # ARRANQUE DE LA APLICACION
 # ---------------------------------------------------------------------------
 
+def configure_logging():
+    """
+    Registro en consola y en un fichero dentro del perfil del usuario.
+
+    El fichero evita escribir en el directorio de trabajo: así la aplicación
+    funciona aunque se ejecute desde una carpeta sin permisos de escritura.
+    """
+
+    log_dir = os.path.join(os.path.expanduser("~"), ".simulador_2n")
+    handlers = [logging.StreamHandler()]
+
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        handlers.append(
+            logging.FileHandler(
+                os.path.join(log_dir, "simulador.log"),
+                encoding="utf-8"
+            )
+        )
+    except OSError as exc:
+        handlers[0].stream.write(
+            "No se pudo abrir el registro en fichero (%s).\n" % exc
+        )
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        handlers=handlers,
+        force=True
+    )
+
+    return log_dir
+
+
 def main():
+    log_dir = configure_logging()
+    LOGGER.info("Inicio del simulador (registro en %s)", log_dir)
+
     root = tk.Tk()
     App(root)
-    root.mainloop()
+
+    try:
+        root.mainloop()
+    finally:
+        LOGGER.info("Cierre del simulador")
 
 if __name__ == "__main__":
     main()

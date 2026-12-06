@@ -18,17 +18,30 @@ caracterización validada de una vivienda real. Deben revisarse antes de usar
 los resultados para tomar decisiones constructivas o energéticas.
 """
 
-import os
-import json
-import math
-import copy
 import calendar
-import hashlib
+import copy
+import functools
+import json
+import logging
+import math
+import linecache
+import os
+import sys
 from datetime import date, datetime, time, timedelta, timezone
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+try:  # Python 3.9 o posterior.
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover - Python 3.8 sin tzdata
+    ZoneInfo = None
+
+LOGGER = logging.getLogger("perdterm")
+
 CONFIG_FILE = "vivienda_config.json"
+
+# Version del esquema de configuracion. Ver migrate_config().
+CONFIG_VERSION = 2
 
 DEFAULT_WEATHER = [
     # Hora, temperatura exterior (°C), humedad relativa exterior (%), radiación (W/m²), velocidad viento, dirección viento
@@ -42,12 +55,15 @@ DEFAULT_WEATHER = [
     [21, 11.7, 68, 0, 2.5, 270], [22, 10.5, 69, 0, 2.5, 270], [23, 9.3, 72, 0, 2.5, 270]
 ]
 DEFAULT_CONFIG = {
+    "config_version": CONFIG_VERSION,
     "pressure_pa": 101325.0,
     "target_temperature": 20.0,
     "target_rh": 60.0,
     "initial_temperature": 18.0,
     "initial_rh": 85.0,
     "people": 1,
+    # Horas 0-23. La hora final es la ultima hora ocupada (inclusiva).
+    # Si el inicio es mayor que el fin, el horario cruza la medianoche.
     "occupancy_start": 8,
     "occupancy_end": 23,
     "moisture_per_person_g_h": 55.0,
@@ -111,9 +127,7 @@ DEFAULT_CONFIG = {
             "window_open_ratio": 0.5,
             "window_open_height": 1.2,
             "window_ventilation_mode": "single_sided",
-            "window_opening_area_m2": 0.0,
             "window_airflow_m3_h": None,
-            "wind_factor": 0.60,
             "window_discharge_coefficient": 0.60,
             "hygroscopic_buffer_factor": 2.5,
             "internal_coupling_w_m2k": 7.8,
@@ -140,9 +154,7 @@ DEFAULT_CONFIG = {
             "window_open_ratio": 0.5,
             "window_open_height": 1.2,
             "window_ventilation_mode": "single_sided",
-            "window_opening_area_m2": 0.0,
             "window_airflow_m3_h": None,
-            "wind_factor": 0.60,
             "window_discharge_coefficient": 0.60,
             "hygroscopic_buffer_factor": 1.3,
             "internal_coupling_w_m2k": 8.5,
@@ -169,9 +181,7 @@ DEFAULT_CONFIG = {
             "window_open_ratio": 0.5,
             "window_open_height": 1.2,
             "window_ventilation_mode": "single_sided",
-            "window_opening_area_m2": 0.0,
             "window_airflow_m3_h": None,
-            "wind_factor": 0.60,
             "window_discharge_coefficient": 0.60,
             "hygroscopic_buffer_factor": 2.0,
             "internal_coupling_w_m2k": 8.0,
@@ -183,6 +193,7 @@ DEFAULT_CONFIG = {
     "altitude_m": None,
     "solar_date": date.today().isoformat(),
     "solar_utc_offset_hours": None,
+    "timezone_name": None,
     "solar_glazing_area_factor": 0.90,
     "solar_ground_reflectance": 0.20,
     "solar_shading_factor": 1.0,
@@ -193,6 +204,77 @@ DEFAULT_CONFIG = {
     "weather_timezone": None,
     "weather_utc_offset_seconds": None,
     "weather_source": "manual"
+}
+
+# ---------------------------------------------------------------------------
+# PRESETS COMPARTIDOS POR EL MOTOR Y LA INTERFAZ
+# ---------------------------------------------------------------------------
+# Viven en el motor para que la interfaz, los tests y cualquier script de
+# lotes usen exactamente los mismos valores de referencia.
+
+THERMAL_MASS_PRESETS = {
+    "Ligera": 30000.0,
+    "Media": 60000.0,
+    "Pesada": 120000.0,
+    "Muy pesada": 200000.0
+}
+
+U_VALUE_PRESETS = {
+    "window_u": {
+        "Vidrio simple + marco convencional": 5.7,
+        "Doble vidrio convencional": 2.7,
+        "Doble vidrio bajo emisivo": 1.6,
+        "Triple vidrio aislante": 0.9
+    },
+
+    "wall_u": {
+        "Mampostería de piedra maciza gruesa": 1.6,
+        "Fábrica de ladrillo sin cámara": 1.8,
+        "Doble hoja con cámara sin aislamiento": 1.3,
+        "Doble hoja con cámara aislada": 0.65,
+        "Muro con aislamiento continuo 8-10 cm": 0.35
+    },
+
+    "roof_u": {
+        "Cubierta sin aislamiento": 1.8,
+        "Cubierta con aislamiento 5 cm": 0.65,
+        "Cubierta con aislamiento 8 cm": 0.45,
+        "Cubierta con aislamiento 12 cm": 0.30
+    },
+
+    "floor_u": {
+        "Suelo sin aislamiento": 1.5,
+        "Suelo con aislamiento 5 cm": 0.55,
+        "Suelo con aislamiento 8 cm": 0.40,
+        "Suelo con aislamiento 10 cm": 0.32
+    }
+}
+
+# La solera en contacto con el terreno puede tener una U distinta del suelo
+# expuesto, pero los valores de referencia son los mismos.
+U_VALUE_PRESETS["floor_ground_u"] = dict(U_VALUE_PRESETS["floor_u"])
+
+ROOM_FINISH_PRESETS = {
+    "Superficies impermeables / alicatado (Baño, Cocina)": {
+        "hygroscopic_buffer_factor": 1.15,
+        "internal_coupling_w_m2k": 8.5,
+        "solar_mass_fraction": 0.65
+    },
+    "Yeso pintado estándar sin mobiliario": {
+        "hygroscopic_buffer_factor": 1.60,
+        "internal_coupling_w_m2k": 8.0,
+        "solar_mass_fraction": 0.60
+    },
+    "Yeso pintado + mobiliario estándar (Salón, Pasillo)": {
+        "hygroscopic_buffer_factor": 2.40,
+        "internal_coupling_w_m2k": 7.8,
+        "solar_mass_fraction": 0.60
+    },
+    "Madera, textiles abundantes o revoco de arcilla/cal (Dormitorio)": {
+        "hygroscopic_buffer_factor": 3.20,
+        "internal_coupling_w_m2k": 7.2,
+        "solar_mass_fraction": 0.55
+    }
 }
 
 # CONEXIONES ENTRE ESTANCIAS
@@ -241,6 +323,39 @@ SOLAR_ORIENTATIONS = {
 
 GRAVITY = 9.80665
 
+
+def clamp(value, low, high):
+    """Limita un valor al intervalo cerrado [low, high]."""
+    return max(low, min(high, value))
+
+
+def occupancy_hours(start, end):
+    """
+    Conjunto de horas con ocupación (0-23).
+
+    Convención horaria: el día se numera de 0 a 23. La hora 23 abarca desde
+    las 23:00 hasta las 23:59:59. La hora final es inclusiva, de modo que
+    start == end ocupa exactamente una hora y 0-23 cubre el día completo.
+
+    Si el inicio es mayor que el fin, el horario cruza la medianoche
+    (por ejemplo, 22-7 ocupa de las 22:00 a las 07:59).
+    """
+    start = int(start) % 24
+    end = int(end) % 24
+    if start <= end:
+        return set(range(start, end + 1))
+    return set(range(start, 24)) | set(range(0, end + 1))
+
+
+def occupancy_description(start, end):
+    """Texto legible del horario de ocupación, para mensajes e informes."""
+    hours = occupancy_hours(start, end)
+    return "horas %s (%d h)" % (
+        ", ".join("%02d" % hour for hour in sorted(hours)),
+        len(hours),
+    )
+
+
 # ---------------------------------------------------------------------------
 # PSICROMETRIA
 # ---------------------------------------------------------------------------
@@ -252,7 +367,6 @@ class Psychrometrics:
     CP_AIR = 1006.0
     CP_VAPOUR = 1860.0
     MOLECULAR_RATIO = 0.621945
-    H_FG = 2450000.0 # no se usa, sustituido por latent_heat_vaporization_j_kg
     r_dry = 287.055
     r_vapour = 461.495
     SECONDS_PER_HOUR = 3600.0
@@ -319,9 +433,6 @@ class Psychrometrics:
             else:
                 hi = mid
         return (lo + hi) / 2.0
-
-    def enthalpy_kj_kg(self, t_c, w):
-        return 1.006 * t_c + w * (2501.0 + 1.86 * t_c)
 
     @staticmethod
     def air_density(temperature, humidity_ratio, pressure):
@@ -570,44 +681,6 @@ class Room:
             + ua_floor_exposed
         )
 
-    def total_ua(self, ach_override=None, temperature=None,
-                 humidity_ratio=0.0, pressure=Psychrometrics.P_ATM):
-        """
-        Calcula la conductancia térmica total de una estancia.
-
-        Si se proporcionan temperatura, humedad específica y presión,
-        calcula el UA de ventilación a partir de la masa de aire seco.
-
-        Sin esos parámetros utiliza la aproximación convencional
-        basada en RHO_AIR y CP_AIR.
-        """
-
-        ach = (
-            float(self.get("air_changes_h", 0.0))
-            if ach_override is None
-            else max(0.0, float(ach_override))
-        )
-
-        vol = self.volume()
-
-        if temperature is None:
-            ua_vent = Psychrometrics.VENT_HEAT_W_PER_M3H_K * ach * vol
-        else:
-            dry_mass = Psychrometrics.dry_air_mass(
-                vol,
-                float(temperature),
-                max(0.0, float(humidity_ratio)),
-                pressure
-            )
-            cp_moist = (
-                Psychrometrics.CP_AIR
-                + Psychrometrics.CP_VAPOUR * max(0.0, float(humidity_ratio))
-            )
-            mass_flow_kg_s = dry_mass * ach / 3600.0
-            ua_vent = mass_flow_kg_s * cp_moist
-
-        return max(0.0, self.envelope_ua() + ua_vent)
-
     def total_capacity(self, thermal_mass_override=None):
         """Capacidad térmica efectiva de la estancia, J/K."""
         vol = self.volume()
@@ -658,10 +731,15 @@ class Room:
         return h_int * internal_area
 
     def occupancy(self, config, hour):
-        """Número de personas presentes en la estancia.
+        """Número de personas presentes en la estancia a una hora dada.
+
+        Convención horaria 0-23 con hora final inclusiva (ver occupancy_hours).
+        La hora 23 representa el intervalo 23:00-23:59:59, de modo que no
+        existe la hora 24: el día completo se expresa como 0-23.
 
         Si la hora de inicio es mayor que la de fin, el horario cruza
-        la medianoche (por ejemplo, de 22 h a 7 h).
+        la medianoche (por ejemplo, de 22 h a 7 h). Inicio igual a fin
+        ocupa una única hora.
         """
         people_override = self.get("_people_override")
         if people_override is not None:
@@ -671,14 +749,7 @@ class Room:
         end = int(config.get("occupancy_end", DEFAULT_CONFIG["occupancy_end"]))
         hour = int(hour) % 24
 
-        if start == end:
-            present = False
-        elif start < end:
-            present = start <= hour < end
-        else:
-            present = hour >= start or hour < end
-
-        if not present:
+        if hour not in occupancy_hours(start, end):
             return 0
 
         return max(0, int(self.get("people", 0)))
@@ -789,14 +860,15 @@ class Room:
         En caso contrario, calcula el caudal a partir de la superficie efectiva
         de apertura, la velocidad del viento y el tiro térmico, sin factores
         auxiliares desconectados de la interfaz.
-            Q = Cd * A * v * wind_factor
 
-        Es una aproximación simplificada. No resuelve presiones de fachada,
-        ventilación cruzada ni diferencias de presión por altura.
+        Es una aproximación simplificada. No resuelve presiones de fachada
+        ni diferencias de presión por altura.
 
         - Modo 'single_sided' (defecto): fórmula empírica de Phaff y De Gids
-          combinando viento y tiro térmico en cuadratura.
-        - Modo 'cross': ventilación cruzada si hay huecos en fachadas opuestas.
+          combinando viento y tiro térmico en cuadratura, con la altura
+          efectiva de apertura h = window_open_height * window_open_ratio.
+        - Modo 'cross': ventilación cruzada simplificada si hay huecos en
+          fachadas opuestas.
         """
         if not self.get("windows_open", False):
             return 0.0
@@ -817,7 +889,10 @@ class Room:
         tin = float(t_indoor) if t_indoor is not None else tout
         delta_t = abs(tin - tout)
 
+        # Altura efectiva: la fracción de apertura reduce tanto la superficie
+        # como la altura libre del hueco (el marco superior no se abre).
         open_height = max(0.2, float(self.get("window_open_height", 1.2)))
+        effective_height = max(0.1, open_height * open_ratio)
         vent_mode = self.get("window_ventilation_mode", "single_sided")
 
         if vent_mode == "cross":
@@ -826,18 +901,25 @@ class Room:
         else:
             # Phaff & De Gids: viento y tiro térmico en cuadratura
             c1, c2, c3 = 0.001, 0.0035, 0.01
-            v_eff = math.sqrt(c1 * (wind_speed ** 2) + c2 * open_height * delta_t + c3)
+            v_eff = math.sqrt(
+                c1 * (wind_speed ** 2) + c2 * effective_height * delta_t + c3
+            )
             q_m3_s = 0.5 * area * v_eff
 
         return max(0.0, q_m3_s * 3600.0)
 
-    def envelope_conductance_and_equivalent_temp(self, config, weather, day_offset=0):
+    def envelope_conductance_and_equivalent_temp(self, config, weather,
+                                                 day_offset=0,
+                                                 wall_conditions=None):
         """
         Calcula UA de la envolvente (W/K) y la temperatura exterior efectiva
         ponderada por conductancia, incorporando:
         - Temperatura sol-aire en cubiertas y muros exteriores.
         - Temperatura estable del terreno en soleras (floor_against_ground = True).
         - Temperatura del aire exterior en vidrios y forjados ventilados.
+
+        wall_conditions permite reutilizar las condiciones de los paños ya
+        calculadas en el mismo subpaso (el cálculo solar es el más caro).
         """
         tout = float(weather["temperature"])
         ghi = max(0.0, float(weather.get("solar", 0.0)))
@@ -854,7 +936,10 @@ class Room:
         )
         t_sol_air_roof = tout + alpha_ext * roof_irradiance / max(1.0, self.H_EXT) - sky_loss_k
 
-        wall_conditions = self.wall_surface_external_conditions(config, weather, day_offset)
+        if wall_conditions is None:
+            wall_conditions = self.wall_surface_external_conditions(
+                config, weather, day_offset
+            )
         ua_wall = sum(area * u_value for area, u_value, _ in wall_conditions)
         weighted_wall_t = sum(area * u_value * t_sa for area, u_value, t_sa in wall_conditions)
         t_sol_air_wall = weighted_wall_t / ua_wall if ua_wall > 1e-9 else tout
@@ -883,7 +968,9 @@ class Room:
         t_env_eq = weighted_t / ua_env
         return ua_env, t_env_eq, t_sol_air_wall, t_sol_air_roof, t_floor_ground
 
-    def compute_surface_condensation(self, state, config, weather, psych, pressure, dt_s, day_offset=0):
+    def compute_surface_condensation(self, state, config, weather, psych,
+                                    pressure, dt_s, day_offset=0,
+                                    envelope=None, wall_conditions=None):
         """
         Evalúa T_si = T_in - U * R_si * (T_in - T_ext_superficie) para cada cerramiento
         de la estancia (vidrios, muros, cubierta, suelo) con R_si = 0.13 m²K/W.
@@ -898,15 +985,24 @@ class Room:
         w = max(0.0, float(state["w"]))
         tout = float(weather["temperature"])
 
-        _, _, t_wall_ext, t_roof_ext, t_floor_ext = (
-            self.envelope_conductance_and_equivalent_temp(config, weather, day_offset)
-        )
+        if envelope is None:
+            envelope = self.envelope_conductance_and_equivalent_temp(
+                config, weather, day_offset,
+                wall_conditions=wall_conditions,
+            )
+        t_roof_ext = envelope[3]
+        t_floor_ext = envelope[4]
+
+        if wall_conditions is None:
+            wall_conditions = self.wall_surface_external_conditions(
+                config, weather, day_offset
+            )
 
         surfaces = [
             ("glass", self.window_area_total(), max(0.0, float(self.get("window_u", 0.0))), tout),
             ("roof", max(0.0, float(self.get("roof_area", 0.0))), max(0.0, float(self.get("roof_u", 0.0))), t_roof_ext)
         ]
-        for wall_area, wall_u, wall_t_ext in self.wall_surface_external_conditions(config, weather, day_offset):
+        for wall_area, wall_u, wall_t_ext in wall_conditions:
             surfaces.append(("wall", wall_area, wall_u, wall_t_ext))
 
         floor_u_exposed = max(0.0, float(self.get("floor_u", 0.0)))
@@ -995,31 +1091,6 @@ class Room:
 
         return condensed_kg, glass_condensed_kg, latent_heat_w, min_t_si
 
-
-def clamp(value, low, high):
-    return max(low, min(high, value))
-
-def exact_thermal_step(t0, tout, ua, capacity, gains_w, dt_s):
-    """
-    Solución exacta de:
-        C*dT/dt = UA*(Text-T) + ganancias
-
-    Se supone que UA, Text y las ganancias permanecen constantes
-    durante el subpaso.
-    """
-    if capacity <= 0:
-        return t0
-
-    if ua <= 1e-12:
-        return t0 + gains_w * dt_s / capacity
-
-    decay = math.exp(-ua * dt_s / capacity)
-
-    return (
-        tout +
-        (t0 - tout) * decay +
-        (gains_w / ua) * (1.0 - decay)
-    )
 
 def fetch_open_meteo_weather(config, forecast_hours=24):
     """
@@ -1237,14 +1308,49 @@ def last_sunday_of_month(year, month):
         - timedelta(days=(last_date.weekday() + 1) % 7)
     )
 
+def resolve_timezone(name):
+    """Devuelve un tzinfo de la base IANA, o None si no puede resolverse."""
+    name = str(name or "").strip()
+
+    if not name or ZoneInfo is None:
+        return None
+
+    try:
+        return ZoneInfo(name)
+    except Exception as exc:  # ZoneInfoNotFoundError o tzdata ausente
+        LOGGER.warning(
+            "Zona horaria desconocida %r (%s); se aplica la regla española.",
+            name,
+            exc,
+        )
+        return None
+
+
+def solar_timezone(day, config):
+    """
+    Zona horaria aplicada al instante solar.
+
+    Prioridad:
+        1. timezone_name (IANA, con horario de verano automático).
+        2. solar_utc_offset_hours (desfase fijo).
+        3. Regla española de solar_utc_offset (UTC+1 / UTC+2).
+    """
+
+    tz = resolve_timezone(config.get("timezone_name"))
+
+    if tz is not None:
+        return tz
+
+    return timezone(timedelta(hours=solar_utc_offset(day, config)))
+
+
 def solar_utc_offset(day, config):
     """
-    Obtiene el desfase horario respecto a UTC.
+    Desfase horario respecto a UTC en horas.
 
-    Por defecto utiliza el horario de España peninsular:
-    UTC+1 en invierno y UTC+2 en verano.
-
-    Puede sobrescribirse mediante solar_utc_offset_hours.
+    Se usa como respaldo cuando no hay zona horaria IANA configurada:
+    horario de España peninsular (UTC+1 en invierno, UTC+2 en verano)
+    o el valor fijo de solar_utc_offset_hours.
     """
 
     configured = config.get("solar_utc_offset_hours")
@@ -1265,13 +1371,75 @@ def solar_utc_offset(day, config):
 
     return 1.0
 
+@functools.lru_cache(maxsize=1)
+def _solarposition_backend():
+    """
+    Carga perezosa de pvlib.
+
+    Devuelve (pandas, get_solarposition) o None si pvlib no está instalado.
+    Se memoriza para no repetir el import en cada hora simulada.
+    """
+
+    try:
+        import pandas as pd
+        from pvlib.solarposition import get_solarposition
+
+    except ImportError as exc:
+        LOGGER.info(
+            "pvlib no disponible (%s); se usa la aproximación NOAA.", exc
+        )
+        return None
+
+    return pd, get_solarposition
+
+
+@functools.lru_cache(maxsize=8192)
+def _spa_position(when_iso, latitude, longitude, altitude):
+    """
+    Posición solar NREL SPA memorizada.
+
+    Una simulación de 24 h con paso de 1 h repite el mismo instante para
+    cada estancia y cada fachada, de modo que la caché elimina miles de
+    llamadas idénticas a pvlib.
+    """
+
+    backend = _solarposition_backend()
+
+    if backend is None:
+        raise RuntimeError("pvlib no disponible")
+
+    pd, get_solarposition = backend
+
+    position = get_solarposition(
+        pd.DatetimeIndex([datetime.fromisoformat(when_iso)]),
+        latitude=latitude,
+        longitude=longitude,
+        altitude=altitude,
+        method="nrel_numpy",
+    )
+
+    elevation = float(position["elevation"].iloc[0])
+    azimuth = float(position["azimuth"].iloc[0]) % 360.0
+    cos_zenith = math.sin(math.radians(elevation))
+
+    return elevation, azimuth, clamp(cos_zenith, -1.0, 1.0)
+
+
+def clear_solar_cache():
+    """Vacía las cachés de posición solar (tests y cambios de emplazamiento)."""
+
+    _solar_position_cached.cache_clear()
+    _spa_position.cache_clear()
+    _solarposition_backend.cache_clear()
+
+
 def solar_position(hour, config, day_offset=0,
                    timestamp=None):
     """
     Calcula la posición solar.
 
     Prioridad:
-        1. pvlib, algoritmo NREL SPA.
+        1. pvlib, algoritmo NREL SPA (memorizado).
         2. Aproximación NOAA como alternativa sin dependencias.
 
     Devuelve:
@@ -1298,20 +1466,26 @@ def solar_position(hour, config, day_offset=0,
 
         if solar_dt.tzinfo is None:
 
-            offset_seconds = config.get(
-                "weather_utc_offset_seconds"
-            )
+            if config.get("timezone_name") or (
+                config.get("solar_utc_offset_hours") is not None
+            ):
+                # Configuración explícita: zona IANA o desfase fijo elegido
+                # por el usuario, con horario de verano automático.
+                tz = solar_timezone(solar_dt.date(), config)
 
-            if offset_seconds is None:
-                offset_hours = solar_utc_offset(
-                    solar_dt.date(),
-                    config
+            else:
+                offset_seconds = config.get(
+                    "weather_utc_offset_seconds"
                 )
-                offset_seconds = offset_hours * 3600.0
 
-            tz = timezone(
-                timedelta(seconds=float(offset_seconds))
-            )
+                if offset_seconds is None:
+                    offset_seconds = (
+                        solar_utc_offset(solar_dt.date(), config) * 3600.0
+                    )
+
+                tz = timezone(
+                    timedelta(seconds=float(offset_seconds))
+                )
 
             solar_dt = solar_dt.replace(
                 tzinfo=tz
@@ -1334,14 +1508,7 @@ def solar_position(hour, config, day_offset=0,
             base_date + timedelta(days=int(day_offset))
         )
 
-        offset_hours = solar_utc_offset(
-            current_date,
-            config
-        )
-
-        tz = timezone(
-            timedelta(hours=offset_hours)
-        )
+        tz = solar_timezone(current_date, config)
 
         solar_dt = (
             datetime.combine(
@@ -1387,55 +1554,57 @@ def solar_position(hour, config, day_offset=0,
 
     altitude = config.get("altitude_m")
 
+    altitude_value = (
+        None if altitude is None
+        else float(altitude)
+    )
+
     # --------------------------------------------------------------
-    # 2. PVLIB: NREL SPA
+    # 2. CÁLCULO MEMORIZADO (pvlib SPA o NOAA)
     # --------------------------------------------------------------
+
+    return _solar_position_cached(
+        solar_dt.isoformat(),
+        latitude,
+        longitude,
+        altitude_value,
+    )
+
+
+@functools.lru_cache(maxsize=8192)
+def _solar_position_cached(when_iso, latitude, longitude, altitude):
+    """
+    Posición solar memorizada, independientemente del motor de cálculo.
+
+    La clave es el instante con su zona horaria y el emplazamiento, de modo
+    que estancias y fachadas reutilizan el mismo resultado dentro de una hora
+    simulada. Se guarda también el resultado NOAA para no repetir el
+    intento de importar pvlib en cada llamada.
+    """
 
     try:
-        import pandas as pd
-        from pvlib.solarposition import get_solarposition
+        return _spa_position(when_iso, latitude, longitude, altitude)
 
-        times = pd.DatetimeIndex([
-            solar_dt
-        ])
-
-        position = get_solarposition(
-            times,
-            latitude=latitude,
-            longitude=longitude,
-            altitude=(
-                None if altitude is None
-                else float(altitude)
-            ),
-            method="nrel_numpy"
-        )
-
-        elevation = float(
-            position["elevation"].iloc[0]
-        )
-
-        azimuth = float(
-            position["azimuth"].iloc[0]
-        ) % 360.0
-
-        cos_zenith = math.sin(
-            math.radians(elevation)
-        )
-
-        return (
-            elevation,
-            azimuth,
-            clamp(cos_zenith, -1.0, 1.0)
-        )
-
-    except Exception:
-        # Si pvlib no está instalado o no puede calcular,
-        # se utiliza la alternativa NOAA.
+    except RuntimeError:
+        # pvlib no está instalado: se pasa a NOAA sin ruido en el log.
         pass
 
-    # --------------------------------------------------------------
-    # 3. ALTERNATIVA NOAA
-    # --------------------------------------------------------------
+    except Exception as exc:
+        # Error interno de pvlib: no debe detener la simulación.
+        LOGGER.warning(
+            "pvlib no pudo calcular la posición solar de %s (%s); "
+            "se usa la aproximación NOAA.",
+            when_iso,
+            exc,
+        )
+
+    return _noaa_position(when_iso, latitude, longitude)
+
+
+def _noaa_position(when_iso, latitude, longitude):
+    """Aproximación NOAA, sin dependencias externas."""
+
+    solar_dt = datetime.fromisoformat(when_iso)
 
     day_of_year = solar_dt.timetuple().tm_yday
 
@@ -1913,7 +2082,7 @@ def connection_exchange_m3_h(connection, state_a, state_b,
     # Caudal de ventana activo en ambas estancias conectadas
     q_win_a = max(0.0, float(state_a.get("_external_ventilation_m3_h", state_a.get("_window_airflow", 0.0))))
     q_win_b = max(0.0, float(state_b.get("_external_ventilation_m3_h", state_b.get("_window_airflow", 0.0))))
-    
+
     # Se usa el máximo flujo de ventana que empuja aire a través de la conexión
     q_induced = connection_ventilation_exchange(
         connection, max(q_win_a, q_win_b)
@@ -2066,6 +2235,50 @@ def align_weather_midpoint(weather_rows):
 
     return aligned
 
+def build_weather_timeline(weather_rows, weather_times, hours):
+    """
+    Empareja cada hora simulada con su fila meteorológica y su marca temporal.
+
+    Si el perfil dura menos que la simulación se repite cíclicamente, pero la
+    marca temporal avanza con el reloj: la hora h usa primera_marca + h horas.
+    Así una simulación de varios días no reutiliza la fecha del primer día ni
+    evalúa la posición solar del día equivocado.
+    """
+
+    return [
+        weather_timeline_entry(weather_rows, weather_times, hour)
+        for hour in range(int(hours))
+    ]
+
+
+def weather_timeline_entry(weather_rows, weather_times, hour):
+    """Fila meteorológica y marca temporal correspondientes a una hora."""
+
+    count = len(weather_rows)
+
+    if count <= 0:
+        raise ValueError("El perfil meteorológico está vacío.")
+
+    index = int(hour) % count
+    times = list(weather_times or [])
+
+    if times and len(times) == count:
+        try:
+            first_dt = datetime.fromisoformat(str(times[0]))
+        except ValueError:
+            first_dt = None
+        if first_dt is not None:
+            return (
+                weather_rows[index],
+                (first_dt + timedelta(hours=int(hour))).isoformat(),
+            )
+
+    if index < len(times):
+        return weather_rows[index], times[index]
+
+    return weather_rows[index], None
+
+
 # ---------------------------------------------------------------------------
 # EQUIPOS
 # ---------------------------------------------------------------------------
@@ -2087,25 +2300,41 @@ def dehumidifier_capacity_kg_h(dehumidifier_l_day, temperature_c, rh_pct):
     f_rh = clamp((rh - 35.0) / 45.0, 0.0, 1.15)
     return (nominal / 24.0) * f_t * f_rh
 
-def heater_efficiency(heating_type, cop=3.0):
+def heater_efficiency(heating_type, cop=3.0, flued=False):
+    """
+    Rendimiento útil: calor entregado por unidad de energía consumida.
+
+    - heat_pump: COP (calor por kWh eléctrico).
+    - electric: 1.0, toda la electricidad acaba como calor en la estancia.
+    - butane (y combustibles): 1.0 si el aparato no tiene salida de humos,
+      porque toda la energía del gas se cede al local; 0.90 si es estanco,
+      ya que las pérdidas de la chimenea abandonan la vivienda.
+
+    El valor 1.0 del aparato no estanco no implica mayor rendimiento real:
+    el PCI se entrega íntegro al local, pero una parte lo hace como vapor
+    de agua que después hay que ventilar o deshumidificar.
+    """
     if heating_type == "heat_pump":
         return max(1.0, float(cop))
     if heating_type == "electric":
         return 1.0
-    return 0.90
+    return 0.90 if flued else 1.0
 
-def heater_energy_kwh(thermal_kwh, heating_type, cop=3.0):
-    if heating_type == "heat_pump":
-        return thermal_kwh / max(1.0, float(cop))
-    if heating_type == "electric":
-        return thermal_kwh
-    return thermal_kwh / max(0.1, heater_efficiency(heating_type, cop))
 
-def heater_butane_kg(thermal_kwh, heating_type):
+def heater_energy_kwh(thermal_kwh, heating_type, cop=3.0, flued=False):
+    """Energía de combustible o electricidad consumida para un calor útil."""
+
+    efficiency = heater_efficiency(heating_type, cop, flued=flued)
+    return max(0.0, float(thermal_kwh)) / max(0.1, efficiency)
+
+
+def heater_butane_kg(thermal_kwh, heating_type, flued=False):
+    """Kilogramos de butano consumidos (PCI 12.8 kWh/kg)."""
+
     if heating_type != "butane":
         return 0.0
-    fuel_kwh = heater_energy_kwh(thermal_kwh, heating_type)
-    return fuel_kwh / 12.8
+
+    return heater_energy_kwh(thermal_kwh, heating_type, flued=flued) / 12.8
 
 # ---------------------------------------------------------------------------
 # ESTADO DE LAS ESTANCIAS
@@ -2195,17 +2424,25 @@ def exchange_air_between_rooms(room_map, states, connections, pressure, dt_s, co
     estancias. De este modo, el resultado no depende del orden
     en que estén definidas las conexiones.
 
-    Se limita el intercambio acumulado de cada estancia al 45 %
-    de su masa de aire seco durante un subpaso, para evitar
-    inestabilidades numéricas.
-
     La energía intercambiada se incorpora a la capacidad térmica
     efectiva de cada estancia, que representa conjuntamente
     el aire y la masa térmica equivalente del recinto.
 
-    Resuelve analíticamente (solución exponencial exacta de dos zonas)
-    el intercambio de masa de vapor, calor sensible por aire y conducción
-    a través de tabiques interiores, sin necesidad de topes artificiales.
+    Límites numéricos (explícitos y con el mismo criterio para todas
+    las conexiones de un nodo):
+
+      - Caudal: la suma de caudales que atraviesa una estancia se limita
+        al 45 % de su masa de aire seco por subpaso (flow_scale).
+      - Conducción por tabiques: la suma de UA de las conexiones de una
+        estancia se limita al 45 % de su capacidad térmica por subpaso
+        (conduction_scale).
+
+    Ambos factores se aplican por igual a todas las aristas de la estancia,
+    de modo que el reparto entre conexiones se mantiene y la solución sigue
+    siendo independiente del orden de las conexiones. El transporte de
+    energía usa una solución exponencial exacta por arista; los topes
+    evitan que la acumulación de muchas conexiones vacíe un nodo en un
+    solo subpaso cuando el caudal configurado es desproporcionado.
     """
 
     dt_s = max(0.0, float(dt_s))
@@ -2357,14 +2594,26 @@ def exchange_air_between_rooms(room_map, states, connections, pressure, dt_s, co
     for name, state in states.items():
         update_room_thermal_properties(room_map[name], state, pressure)
 
-def apply_condensation(state, psych, pressure):
-    """Condensación del exceso sobre saturación. Devuelve la masa condensada."""
+def apply_condensation(state, psych, pressure, buffer_factor=1.0):
+    """
+    Condensación del exceso sobre saturación. Devuelve la masa condensada.
+
+    La humedad se retira de la misma masa efectiva que usan el balance y la
+    condensación superficial (aire seco por el factor higroscópico). Antes se
+    usaba solo el aire seco, de modo que el mismo exceso de humedad pesaba
+    menos aquí que en los otros dos consumidores.
+    """
+
+    moisture_mass = max(
+        0.01,
+        float(state["dry_air_kg"]) * max(1.0, float(buffer_factor))
+    )
     w_sat = psych.saturation_humidity_ratio( state["temperature"], pressure)
     if state["w"] <= w_sat:
         state["condensation"] = False
         return 0.0
     excess = state["w"] - w_sat
-    condensate = excess * state["dry_air_kg"]
+    condensate = excess * moisture_mass
     state["w"] = w_sat
     state["condensate_kg"] += condensate
     state["condensate_hour_kg"] += condensate
@@ -2389,7 +2638,6 @@ def simulate_room_substep(room, state, config, weather, psych, hour, dt_s):
 
     tout = float(weather["temperature"])
     rhout = float(weather["rh"])
-    wind_speed = max(0.0, float(weather.get("wind_speed_m_s", 0.0)))
     solar_ghi = max(0.0, float(weather["solar"]))
     wout = psych.humidity_ratio(tout, rhout, pressure)
 
@@ -2454,7 +2702,7 @@ def simulate_room_substep(room, state, config, weather, psych, hour, dt_s):
         cop = max(1.3, cop_nominal * (1.0 - 0.025 * (7.0 - tout)))
     else:
         cop = cop_nominal
-        
+
     internal_gain_w = max(
         0.0, float(room.get_param(config, "internal_gain_w", 0.0))
     )
@@ -2466,16 +2714,27 @@ def simulate_room_substep(room, state, config, weather, psych, hour, dt_s):
         ventilation = calculate_room_ventilation(
             room, state, config, weather, psych, pressure
         )
-    ach_base = ventilation["ach_base"]
-    q_window = ventilation["q_window_m3_h"]
     ach_window_used = ventilation["ach_window"]
     ach_auto_used = ventilation["ach_auto"]
     ach_total = ventilation["ach_total"]
 
     # 3. Condensación superficial multisuperficie (T_si = T_in - U * R_si * ΔT)
+    #
+    # La envolvente y las condiciones sol-aire de cada paño se calculan una
+    # sola vez por subpaso y se reutilizan en la condensación y en el balance
+    # térmico: antes se recalculaban dos veces con el mismo resultado.
+    day_offset = int(hour) // 24
+    wall_conditions = room.wall_surface_external_conditions(
+        config, weather, day_offset
+    )
+    envelope = room.envelope_conductance_and_equivalent_temp(
+        config, weather, day_offset, wall_conditions=wall_conditions
+    )
+
     surf_cond_kg, glass_cond_kg, surf_latent_w, min_t_si = (
         room.compute_surface_condensation(
-            state, config, weather, psych, pressure, dt_s, int(hour) // 24
+            state, config, weather, psych, pressure, dt_s, day_offset,
+            envelope=envelope, wall_conditions=wall_conditions
         )
     )
     if surf_cond_kg > 0.0:
@@ -2496,7 +2755,7 @@ def simulate_room_substep(room, state, config, weather, psych, hour, dt_s):
 
     moisture_rate_kg_s = (people * moisture_per_person / 1000.0) / 3600.0
     sensible_w = people * sensible_gain_per_person + internal_gain_w
-    solar_w = room.solar_gain_w(weather, config, hour, int(hour) // 24)
+    solar_w = room.solar_gain_w(weather, config, hour, day_offset)
 
     solar_mass_frac = clamp(
         float(
@@ -2538,9 +2797,7 @@ def simulate_room_substep(room, state, config, weather, psych, hour, dt_s):
             dehum_heat_w = (electric_heat_w + latent_heat_w) * dehumidifier_heat_factor
 
     # 6. Balance térmico 2N con envolvente sol-aire/terreno y calor latente superficial
-    ua_env, t_env_eq, _, _, _ = room.envelope_conductance_and_equivalent_temp(
-        config, weather, int(hour) // 24
-    )
+    ua_env, t_env_eq = envelope[0], envelope[1]
     state["ua_envelope"] = ua_env
     mean_w = 0.5 * (max(0.0, w_initial) + max(0.0, wout))
     cp_moist = Psychrometrics.CP_AIR + Psychrometrics.CP_VAPOUR * mean_w
@@ -2627,19 +2884,23 @@ def simulate_room_substep(room, state, config, weather, psych, hour, dt_s):
     combustion_rate_kg_s = 0.0
     butane_kg_step = 0.0
 
-    if heating_type == "butane" and heater_kwh_th > 0.0:
+    if heating_type == "butane":
         butane_flued = bool(room.get_param(config, "butane_flued", False))
-        if butane_flued:
-            fuel_kwh = heater_kwh_th / max(0.1, heater_efficiency(heating_type, cop))
-            combustion_g = 0.0
-        else:
-            fuel_kwh = heater_kwh_th
+
+        # Una sola ruta de cálculo: el consumo de gas siempre es
+        # calor útil / rendimiento. El vapor de agua de la combustión solo
+        # entra en el balance interior si el aparato no está estancado.
+        fuel_kwh = heater_energy_kwh(
+            heater_kwh_th, heating_type, cop, flued=butane_flued
+        )
+        butane_kg_step = fuel_kwh / 12.8
+
+        if fuel_kwh > 0.0 and not butane_flued:
             combustion_g = fuel_kwh * float(
                 config.get("combustion_moisture_g_kwh", 121.1)
             )
             combustion_rate_kg_s = (combustion_g / 1000.0) / dt_s
 
-        butane_kg_step = fuel_kwh / 12.8
         heater_kwh = fuel_kwh
     else:
         heater_kwh = heater_energy_kwh(heater_kwh_th, heating_type, cop)
@@ -2686,11 +2947,14 @@ def simulate_room_substep(room, state, config, weather, psych, hour, dt_s):
     update_room_thermal_properties(room, state, pressure)
 
     # Saturación volumétrica residual (solo si w aún excede saturación del aire)
-    air_cond = apply_condensation(state, psych, pressure)
+    air_cond = apply_condensation(state, psych, pressure, buffer_factor)
     if air_cond > 0.0:
         # La condensación residual ocurre al final del subpaso; su efecto
         # medio sobre w y T se aproxima como una corrección de medio paso.
-        w_substep_mean = max(0.0, w_substep_mean - 0.5 * air_cond / dry_mass)
+        w_substep_mean = max(
+            0.0,
+            w_substep_mean - 0.5 * air_cond / effective_moisture_mass
+        )
         h_fg_local = psych.latent_heat_vaporization_j_kg(t_air_new)
         latent_air_delta_t = (air_cond * h_fg_local) / max(100.0, state["air_capacity"])
         state["temperature"] += latent_air_delta_t
@@ -2825,6 +3089,9 @@ def room_hour_result(room, state, config, psych, weather,
         "dew": dew_avg,
         "dew_avg": dew_avg,
         "dew_final": dew,
+        # Temperatura superficial interior más baja registrada en la hora
+        # (mínimo de todos los subpasos y de todos los cerramientos).
+        # No es una media: es el valor que gobierna el riesgo de condensación.
         "surface": t_surface,
         "glass_temperature": t_glass,
         "surface_air_temperature_at_min_surface": state.get(
@@ -2955,6 +3222,67 @@ def normalize_weather_row(row, timestamp=None,
         "utc_offset_seconds": utc_offset_seconds
     }
 
+WEATHER_ROW_KEYS = (
+    "hour",
+    "temperature",
+    "rh",
+    "solar",
+    "wind_speed_m_s",
+    "wind_direction_deg",
+    "dni",
+    "dhi"
+)
+
+
+def weather_row_editable(row):
+    """
+    Campos editables de una fila meteorológica.
+
+    Acepta tanto el formato de lista ([hora, T, HR, GHI, viento, dirección,
+    DNI, DHI]) como el de diccionario, para que la interfaz no dependa de la
+    representación concreta.
+    """
+
+    fields = normalize_weather_row(row)
+
+    return {key: fields[key] for key in WEATHER_ROW_KEYS}
+
+
+def apply_weather_row_edit(row, **values):
+    """
+    Devuelve la fila con los campos indicados actualizados.
+
+    Se conserva el formato original (lista o diccionario) y los campos no
+    editados: antes la interfaz reconstruía la fila con ocho posiciones fijas
+    y perdía cualquier dato adicional o rompía las filas en diccionario.
+    """
+
+    unknown = set(values) - set(WEATHER_ROW_KEYS)
+
+    if unknown:
+        raise ValueError(
+            "Campos meteorológicos desconocidos: %s" %
+            ", ".join(sorted(unknown))
+        )
+
+    if isinstance(row, dict):
+        updated = copy.deepcopy(row)
+        for key, value in values.items():
+            updated[key] = value
+        return updated
+
+    updated = list(row)
+
+    while len(updated) < len(WEATHER_ROW_KEYS):
+        updated.append(None)
+
+    for position, key in enumerate(WEATHER_ROW_KEYS):
+        if key in values:
+            updated[position] = values[key]
+
+    return updated
+
+
 def normalize_connections(config, room_names):
     """
     Normaliza las conexiones.
@@ -2987,12 +3315,6 @@ def normalize_connections(config, room_names):
         connections.append(item)
 
     return connections
-
-import sys
-import os
-import linecache
-import functools
-from datetime import datetime
 
 def debug_calculo(func):
     """
@@ -3127,7 +3449,7 @@ def simulate(config, selected_room=None, hours=24, substep_minutes=5):
 
     # Toda la normalización y preparación se realiza sobre una copia privada:
     # la configuración viva de la interfaz nunca se modifica en una simulación.
-    config = copy.deepcopy(config)
+    config = normalize_config(config)
     hours = int(hours)
     validate_config(config, hours=hours)
 
@@ -3247,19 +3569,13 @@ def simulate(config, selected_room=None, hours=24, substep_minutes=5):
     # 4. SIMULACIÓN HORARIA
     # --------------------------------------------------------------
 
-    for hour in range(hours):
+    timeline = build_weather_timeline(
+        weather_rows,
+        weather_times,
+        hours
+    )
 
-        weather_index = (
-            hour % len(weather_rows)
-        )
-
-        wx_row = weather_rows[weather_index]
-
-        timestamp = (
-            weather_times[weather_index]
-            if weather_index < len(weather_times)
-            else None
-        )
+    for hour, (wx_row, timestamp) in enumerate(timeline):
 
         weather = normalize_weather_row(
             wx_row,
@@ -3347,7 +3663,7 @@ def simulate(config, selected_room=None, hours=24, substep_minutes=5):
                 hour_data[name]["temperature_sum"] += data.get(
                     "t_air_substep_mean", states[name]["temperature"]
                 )
-                
+
                 hour_data[name]["mass_temperature_sum"] += data.get(
                     "t_mass_substep_mean", states[name].get("mass_temperature", states[name]["temperature"])
                 )
@@ -3497,7 +3813,7 @@ def simulate(config, selected_room=None, hours=24, substep_minutes=5):
             weighted_w_avg += (
                 result["w_g_kg_avg"] / 1000.0 * mass
             )
-            
+
         total_mass_cap = sum(max(0.001, float(r.get("mass_capacity_mj_k", 0.0))) for r in room_rows)
         mean_mass_t = sum(
             r.get("mass_temperature", r["tin"]) * max(0.001, float(r.get("mass_capacity_mj_k", 0.0)))
@@ -3591,7 +3907,28 @@ def simulate(config, selected_room=None, hours=24, substep_minutes=5):
             "dew": mean_dew_avg,
             "dew_avg": mean_dew_avg,
             "dew_final": mean_dew,
+            # Media de los mínimos horarios de cada estancia. El riesgo
+            # global se marca si cualquier estancia lo presenta.
             "surface": mean_surface,
+
+            # Agregados de riesgo: la hora se marca en riesgo si cualquier
+            # estancia lo está; el margen es el de la estancia más expuesta.
+            "surface_dewpoint_margin_min": min(
+                (
+                    float(row["surface_dewpoint_margin_min"])
+                    for row in room_rows
+                    if row.get("surface_dewpoint_margin_min") is not None
+                ),
+                default=None,
+            ),
+            "glass_temperature": min(
+                float(row.get("glass_temperature", row.get("surface", 0.0)))
+                for row in room_rows
+            ),
+            "condensation_risk": any(
+                row.get("condensation_risk", False)
+                for row in room_rows
+            ),
 
             "condensation": any(
                 row.get("condensation", False)
@@ -3806,24 +4143,254 @@ def _ensure_room_defaults(rooms):
         room.setdefault("window_open_height", 1.2)
         room.setdefault("window_ventilation_mode", "single_sided")
 
+ROOM_NUMERIC_KEYS = (
+    "height", "floor_area", "window_area", "wall_area", "roof_area",
+    "floor_exposed_area", "window_u", "wall_u", "roof_u", "floor_u",
+    "floor_ground_u", "air_changes_h", "thermal_mass_j_m2k",
+    "people", "internal_gain_w", "heater_kw", "dehumidifier_l_day",
+    "dehumidifier_power_kw", "window_airflow_m3_h",
+    "window_discharge_coefficient", "window_open_ratio",
+    "window_open_height", "hygroscopic_buffer_factor",
+    "internal_coupling_w_m2k", "solar_mass_fraction",
+    "roof_tilt_deg", "roof_azimuth_deg",
+)
+
+ROOM_BOOLEAN_KEYS = (
+    "windows_open", "heater_enabled", "dehumidifier_enabled",
+    "floor_against_ground", "butane_flued",
+)
+
+
+def _to_number(value):
+    """
+    Convierte un valor a número admitiendo coma decimal.
+
+    Los JSON editados a mano y los CSV en español usan "15,5"; aceptarlo aquí
+    evita que la carga falle por un detalle de formato.
+    """
+
+    if isinstance(value, str):
+        value = value.strip().replace(",", ".")
+        if value == "":
+            raise ValueError("valor vacío")
+
+    return float(value)
+
+
+def normalize_room(room):
+    """
+    Devuelve una copia normalizada de una estancia.
+
+    - Completa los valores por defecto que el motor espera encontrar.
+    - Convierte a número los campos numéricos que lleguen como texto (por
+      ejemplo, desde un JSON editado a mano o desde la interfaz).
+    - Elimina claves heredadas que el motor ya no utiliza y migra las que
+      tienen sustituto (window_opening_area_m2 -> window_open_ratio).
+
+    No valida rangos físicos: de eso se encarga validate_config.
+    """
+
+    data = copy.deepcopy(dict(room))
+
+    # Claves heredadas.
+    data.pop("wind_factor", None)
+    data.pop("window_opening_area_m2", None)
+    data.pop("_people_override", None)
+
+    for key in ROOM_BOOLEAN_KEYS:
+        if key in data and data[key] is not None:
+            data[key] = bool(data[key])
+
+    for key in ROOM_NUMERIC_KEYS:
+        value = data.get(key)
+        if value in (None, ""):
+            continue
+        try:
+            data[key] = _to_number(value)
+        except (TypeError, ValueError):
+            raise ValueError(
+                "La estancia %r tiene un valor no numérico en %s: %r"
+                % (data.get("name"), key, value)
+            )
+
+    groups = data.get("wall_groups")
+    if isinstance(groups, list):
+        clean_groups = []
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            item = dict(group)
+            for key in ("area_m2", "u_value"):
+                if item.get(key) not in (None, ""):
+                    try:
+                        item[key] = _to_number(item[key])
+                    except (TypeError, ValueError):
+                        raise ValueError(
+                            "Grupo de muro no numérico en %s: %r"
+                            % (key, item[key])
+                        )
+            item.setdefault("orientation", "AVERAGE")
+            clean_groups.append(item)
+        data["wall_groups"] = clean_groups
+
+    window_groups = data.get("window_groups")
+    if isinstance(window_groups, list):
+        data["window_groups"] = [
+            dict(group) for group in window_groups if isinstance(group, dict)
+        ]
+
+    _ensure_room_defaults([data])
+    return data
+
+
+def migrate_config(data):
+    """
+    Migra una configuración de una versión anterior del esquema.
+
+    Devuelve (configuración migrada, lista de cambios aplicados). No modifica
+    el diccionario recibido. La migración es idempotente: aplicarla dos veces
+    no produce cambios adicionales.
+    """
+
+    config = copy.deepcopy(dict(data))
+    changes = []
+
+    version = config.get("config_version")
+    try:
+        version = 1 if version is None else int(version)
+    except (TypeError, ValueError):
+        version = 1
+
+    # v1 -> v2: la hora de ocupación se expresa de 0 a 23.
+    # 24 significaba "hasta el final del día", que es exactamente la hora 23
+    # en la convención actual (23 abarca de 23:00 a 23:59:59).
+    if int(config.get("occupancy_end", 0) or 0) == 24:
+        config["occupancy_end"] = 23
+        changes.append(
+            "occupancy_end 24 -> 23 (la hora 23 ya incluye hasta las 23:59:59)"
+        )
+
+    # v1 -> v2: window_opening_area_m2 se sustituye por window_open_ratio.
+    for room in config.get("rooms", []) or []:
+        if not isinstance(room, dict):
+            continue
+
+        if "wind_factor" in room:
+            room.pop("wind_factor", None)
+            changes.append(
+                "%s: se elimina wind_factor (no intervenía en el cálculo)"
+                % room.get("name")
+            )
+
+        opening_area = room.pop("window_opening_area_m2", None)
+        if opening_area not in (None, ""):
+            try:
+                opening_area = float(opening_area)
+                window_area = float(room.get("window_area", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                opening_area = 0.0
+                window_area = 0.0
+
+            if window_area > 0.0:
+                ratio = clamp(opening_area / window_area, 0.0, 1.0)
+                room["window_open_ratio"] = round(ratio, 4)
+                changes.append(
+                    "%s: window_opening_area_m2 %g -> window_open_ratio %g"
+                    % (room.get("name"), opening_area, room["window_open_ratio"])
+                )
+
+    if config.get("timezone_name") is None and config.get("weather_timezone"):
+        config["timezone_name"] = config["weather_timezone"]
+        changes.append(
+            "timezone_name toma el valor del perfil meteorológico (%s)"
+            % config["timezone_name"]
+        )
+
+    config["config_version"] = CONFIG_VERSION
+
+    return config, changes
+
+
+def normalize_config(config):
+    """
+    Devuelve una configuración completa y coherente con el esquema actual.
+
+    Se aplica al cargar un JSON, al recibirlo desde la interfaz y en los
+    tests. Nunca modifica el diccionario original, de modo que la
+    configuración viva de la interfaz no se altera al simular.
+    """
+
+    config, changes = migrate_config(config)
+
+    for key, value in DEFAULT_CONFIG.items():
+        if key not in config or config[key] is None and value is not None:
+            if key == "rooms":
+                continue
+            config[key] = copy.deepcopy(value)
+
+    # Convención horaria 0-23: el motor no puede representar la hora 24, de
+    # modo que cualquier valor fuera de rango se acota aquí. validate_config
+    # sigue avisando de los valores inválidos que lleguen sin normalizar.
+    for key in ("occupancy_start", "occupancy_end"):
+        try:
+            value = int(config.get(key, 0))
+        except (TypeError, ValueError):
+            value = 0
+        config[key] = max(0, min(23, value))
+
+    config.setdefault("connections", [])
+    config.setdefault("weather", [])
+
+    rooms = config.get("rooms") or []
+    config["rooms"] = [normalize_room(room) for room in rooms if isinstance(room, dict)]
+
+    connections = []
+    for connection in config.get("connections") or []:
+        if not isinstance(connection, dict):
+            continue
+        item = dict(connection)
+        item.setdefault("type", "open")
+        defaults = DOOR_DEFAULTS.get(item["type"], DOOR_DEFAULTS["open"])
+        for key, value in defaults.items():
+            item.setdefault(key, value)
+        connections.append(item)
+    config["connections"] = connections
+
+    if changes:
+        LOGGER.info("Configuración migrada: %s", "; ".join(changes))
+
+    return config
+
+
 def load_config(path=CONFIG_FILE):
+    """
+    Carga un JSON de configuración y lo devuelve normalizado.
+
+    Si el fichero no existe se devuelve la configuración por defecto. Los
+    ficheros de versiones anteriores se migran automáticamente.
+    """
+
     if os.path.isfile(path):
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
 
-        merged = copy.deepcopy(DEFAULT_CONFIG)
-        merged.update(data)
-        merged.setdefault("connections", [])
-        _ensure_room_defaults(merged.get("rooms") or [])
-        return merged
+        if not isinstance(data, dict):
+            raise ValueError(
+                "El fichero de configuración %s no contiene un objeto JSON." % path
+            )
 
-    merged = copy.deepcopy(DEFAULT_CONFIG)
-    _ensure_room_defaults(merged["rooms"])
-    return merged
+        return normalize_config(data)
+
+    return normalize_config(DEFAULT_CONFIG)
+
 
 def save_config(config, path=CONFIG_FILE):
+    """Guarda la configuración normalizada, con su versión de esquema."""
+
+    data = normalize_config(config)
+
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(config, f, ensure_ascii=False, indent=2)
+        json.dump(data, f, ensure_ascii=False, indent=2)
 
 def validate_config(config, hours=None):
     """Valida parámetros físicos y el número de horas requerido por la simulación."""
@@ -3852,6 +4419,49 @@ def validate_config(config, hours=None):
         raise ValueError(
             "El COP de la bomba de calor debe ser positivo."
         )
+
+    # Rangos de los parámetros globales que consume el modelo. Se comprueban
+    # aquí, en un solo sitio, para que interfaz, JSON y tests compartan límites.
+    ranges = (
+        ("target_temperature", -20.0, 40.0, "La temperatura de consigna"),
+        ("initial_temperature", -20.0, 40.0, "La temperatura inicial"),
+        ("exterior_absorptance", 0.0, 1.0, "La absortancia exterior"),
+        ("solar_ground_reflectance", 0.0, 1.0, "El albedo del terreno"),
+        ("surface_latent_mass_fraction", 0.0, 1.0,
+         "La fracción de calor latente a la masa"),
+        ("solar_mass_fraction", 0.0, 1.0, "La fracción solar a la masa"),
+        ("dehumidifier_heat_factor", 0.0, 1.0,
+         "El factor de calor del deshumidificador"),
+        ("hygroscopic_buffer_factor", 1.0, 20.0,
+         "El factor de amortiguación higroscópica"),
+    )
+
+    for key, low, high, label in ranges:
+        value = config.get(key)
+        if value in (None, ""):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise ValueError("%s debe ser un número (%s)." % (label, key))
+        if not low <= number <= high:
+            raise ValueError(
+                "%s debe estar entre %g y %g (%s = %g)."
+                % (label, low, high, key, number)
+            )
+
+    version = config.get("config_version")
+    if version is not None:
+        try:
+            version = int(version)
+        except (TypeError, ValueError):
+            raise ValueError("config_version debe ser un entero.")
+        if version > CONFIG_VERSION:
+            raise ValueError(
+                "La configuración usa el esquema v%d, más reciente que el "
+                "soportado por este motor (v%d). Actualice el programa."
+                % (version, CONFIG_VERSION)
+            )
 
     weather = config.get("weather") or []
     required_weather_hours = 1 if hours is None else max(1, min(24, int(hours)))
@@ -3944,7 +4554,7 @@ def validate_config(config, hours=None):
             raise ValueError(
                 "%s: el caudal de ventana no puede ser negativo." % name
             )
-            
+
         roof_tilt = float(room.get("roof_tilt_deg", 0.0))
         roof_azimuth = float(room.get("roof_azimuth_deg", 180.0))
         if not 0.0 <= roof_tilt <= 90.0:
@@ -3962,6 +4572,34 @@ def validate_config(config, hours=None):
             orient = str(wall_group.get("orientation", "AVERAGE")).strip().upper()
             if orient not in set(SOLAR_ORIENTATIONS) | {"AVERAGE", "MEDIA", "DESCONOCIDA"}:
                 raise ValueError("%s: orientación de grupo de muro no válida: %s" % (name, orient))
+
+        open_ratio = room.get("window_open_ratio")
+        if open_ratio is not None and not 0.0 <= float(open_ratio) <= 1.0:
+            raise ValueError(
+                "%s: window_open_ratio debe estar entre 0 y 1." % name
+            )
+
+        open_height = room.get("window_open_height")
+        if open_height is not None and not 0.0 < float(open_height) <= 5.0:
+            raise ValueError(
+                "%s: window_open_height debe estar entre 0 y 5 m." % name
+            )
+
+        vent_mode = str(
+            room.get("window_ventilation_mode", "single_sided")
+        ).strip().lower()
+        if vent_mode not in ("single_sided", "cross"):
+            raise ValueError(
+                "%s: modo de ventilación no válido: %s "
+                "(use single_sided o cross)." % (name, vent_mode)
+            )
+
+        cd_window = room.get("window_discharge_coefficient")
+        if cd_window is not None and not 0.0 <= float(cd_window) <= 1.0:
+            raise ValueError(
+                "%s: window_discharge_coefficient debe estar entre 0 y 1."
+                % name
+            )
 
         h_buf = room.get("hygroscopic_buffer_factor")
         if h_buf is not None and float(h_buf) < 1.0:
@@ -3995,6 +4633,35 @@ def validate_config(config, hours=None):
                 "Una estancia no puede conectarse consigo misma."
             )
 
+        conn_type = connection.get("type", "open")
+        if conn_type not in DOOR_DEFAULTS:
+            raise ValueError(
+                "Tipo de conexión no válido: %s (admitidos: %s)."
+                % (conn_type, ", ".join(sorted(DOOR_DEFAULTS)))
+            )
+
+        for key in ("width_m", "height_m"):
+            value = connection.get(key)
+            if value not in (None, "") and float(value) <= 0.0:
+                raise ValueError(
+                    "La %s de la conexión entre %s y %s debe ser positiva."
+                    % (key, a, b)
+                )
+
+        cd_conn = connection.get("discharge_coefficient")
+        if cd_conn not in (None, "") and not 0.0 <= float(cd_conn) <= 1.0:
+            raise ValueError(
+                "El coeficiente de descarga de la conexión entre %s y %s "
+                "debe estar entre 0 y 1." % (a, b)
+            )
+
+        partition_ua = connection.get("partition_ua_w_k")
+        if partition_ua not in (None, "") and float(partition_ua) < 0.0:
+            raise ValueError(
+                "La transmitancia del tabique entre %s y %s no puede ser "
+                "negativa." % (a, b)
+            )
+
         factor = float(
             connection.get("ventilation_transfer_factor", 0.0)
         )
@@ -4025,14 +4692,56 @@ def validate_config(config, hours=None):
                     "no puede ser negativo." % (a, b)
                 )
 
-    occupancy_start = int(config.get("occupancy_start", DEFAULT_CONFIG["occupancy_start"]))
-    occupancy_end = int(config.get("occupancy_end", DEFAULT_CONFIG["occupancy_end"]))
-    if not 0 <= occupancy_start <= 23:
-        raise ValueError("La hora de inicio de ocupación debe estar entre 0 y 23.")
-    if not 0 <= occupancy_end <= 23:
-        raise ValueError("La hora de fin de ocupación debe estar entre 0 y 23.")
-    # La hora final es exclusiva. 00 representa medianoche.
-    # Si inicio y fin coinciden, el intervalo está vacío (sin ocupación).
+    # Convención horaria 0-23 con hora final inclusiva. No existe la hora 24:
+    # el día completo se expresa 0-23. Si inicio es mayor que fin, el horario
+    # cruza la medianoche; si coinciden, la ocupación dura una hora.
+    occupancy_start = config.get(
+        "occupancy_start", DEFAULT_CONFIG["occupancy_start"]
+    )
+    occupancy_end = config.get("occupancy_end", DEFAULT_CONFIG["occupancy_end"])
+
+    for label, value in (
+        ("inicio", occupancy_start),
+        ("fin", occupancy_end),
+    ):
+        try:
+            hour_value = int(value)
+        except (TypeError, ValueError):
+            raise ValueError(
+                "La hora de %s de ocupación debe ser un número entero de 0 a 23."
+                % label
+            )
+        if not 0 <= hour_value <= 23:
+            raise ValueError(
+                "La hora de %s de ocupación debe estar entre 0 y 23 "
+                "(la hora 23 abarca hasta las 23:59:59; no se usa la hora 24)."
+                % label
+            )
+
+    for key, low, high, label in (
+        ("latitude_deg", -90.0, 90.0, "La latitud"),
+        ("longitude_deg", -180.0, 180.0, "La longitud"),
+        ("altitude_m", -500.0, 9000.0, "La altitud"),
+    ):
+        value = config.get(key)
+        if value in (None, ""):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            raise ValueError("%s debe ser un número (%s)." % (label, key))
+        if not low <= number <= high:
+            raise ValueError(
+                "%s debe estar entre %g y %g (%s = %g)."
+                % (label, low, high, key, number)
+            )
+
+    tz_name = config.get("timezone_name")
+    if tz_name not in (None, "") and resolve_timezone(tz_name) is None:
+        raise ValueError(
+            "Zona horaria no válida: %s. Use un identificador IANA, "
+            "por ejemplo Europe/Madrid." % tz_name
+        )
 
     if not 0.0 <= float(config.get("surface_latent_mass_fraction", 0.65)) <= 1.0:
         raise ValueError("surface_latent_mass_fraction debe estar entre 0 y 1.")
@@ -4124,6 +4833,27 @@ def set_wall_u_equivalent(room, target_u):
 
             room["wall_u"] = round(updated_ua / total_area, 4)
             return room["wall_u"]
+
+        # Hay grupos definidos pero ninguno con U activa: si al menos tienen
+        # superficie, se les asigna la U objetivo. Escribir solo room["wall_u"]
+        # no tendría efecto, porque con grupos el motor ignora ese campo.
+        area_groups = [
+            (group, max(0.0, float(group.get("area_m2", 0.0) or 0.0)))
+            for group in groups
+        ]
+        area_groups = [(group, area) for group, area in area_groups if area > 0.0]
+
+        if area_groups:
+            for group, _ in area_groups:
+                group["u_value"] = round(target, 4)
+
+            room["wall_u"] = round(target, 4)
+            return room["wall_u"]
+
+        raise ValueError(
+            "La estancia no tiene superficie de muro con U definida; "
+            "no es posible ajustar la U equivalente."
+        )
 
     room["wall_u"] = round(target, 4)
     return room["wall_u"]
@@ -4324,6 +5054,10 @@ def load_observations_csv(path):
             else:
                 hour_val = int(float(raw_h.replace(",", ".")))
 
+            # Convención 0-23: un CSV exportado con 24 (medianoche del día
+            # siguiente) se interpreta como la hora 0, igual que 0-24 h.
+            hour_val %= 24
+
             def parse_opt_float(key):
                 val = str(row.get(key, "")).strip().replace(",", ".")
                 return float(val) if val != "" else None
@@ -4507,7 +5241,28 @@ def build_result_from_room_records(config, hourly_records, states, hours,
             "dew": mean_dew_avg,
             "dew_avg": mean_dew_avg,
             "dew_final": mean_dew,
+            # Media de los mínimos horarios de cada estancia. El riesgo
+            # global se marca si cualquier estancia lo presenta.
             "surface": mean_surface,
+
+            # Agregados de riesgo: la hora se marca en riesgo si cualquier
+            # estancia lo está; el margen es el de la estancia más expuesta.
+            "surface_dewpoint_margin_min": min(
+                (
+                    float(row["surface_dewpoint_margin_min"])
+                    for row in room_rows
+                    if row.get("surface_dewpoint_margin_min") is not None
+                ),
+                default=None,
+            ),
+            "glass_temperature": min(
+                float(row.get("glass_temperature", row.get("surface", 0.0)))
+                for row in room_rows
+            ),
+            "condensation_risk": any(
+                row.get("condensation_risk", False)
+                for row in room_rows
+            ),
             "condensation": any(r.get("condensation", False) for r in room_rows),
             "tout": room_rows[0]["tout"],
             "rhout": room_rows[0]["rhout"],
@@ -4567,7 +5322,7 @@ def simulate_with_assimilation(config, observations=None, selected_room=None,
             substep_minutes=substep_minutes
         )
 
-    working_cfg = copy.deepcopy(config)
+    working_cfg = normalize_config(config)
     validate_config(working_cfg, hours=hours)
 
     working_cfg["pressure_pa"] = resolve_pressure_pa(working_cfg)
@@ -4588,7 +5343,7 @@ def simulate_with_assimilation(config, observations=None, selected_room=None,
         name: create_room_state(room_obj, working_cfg, psych)
         for name, room_obj in rooms_map.items()
     }
-    
+
     # Diagnósticos de asimilación separados de los estados predichos.
     # Cada entrada representa la frontera temporal indicada por su hora.
     assimilation_diagnostics = {}
@@ -4641,13 +5396,10 @@ def simulate_with_assimilation(config, observations=None, selected_room=None,
         aligned_step_weather = align_weather_midpoint(
             copy.deepcopy(step_cfg["weather"])
         )
-        weather_index = h % len(aligned_step_weather)
-        w_row = aligned_step_weather[weather_index]
-        weather_times = step_cfg.get("weather_times", [])
-        timestamp = (
-            weather_times[weather_index]
-            if weather_index < len(weather_times)
-            else None
+        w_row, timestamp = weather_timeline_entry(
+            aligned_step_weather,
+            step_cfg.get("weather_times", []),
+            h
         )
         weather = normalize_weather_row(
             w_row,

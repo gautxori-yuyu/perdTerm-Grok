@@ -1,0 +1,32 @@
+[project]
+name = "perdterm-simulador"
+version = "9.1.0"
+description = "Simulador higrotérmico 2N para viviendas (motor engine_9 y consola Tk app_tk_9)"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+solar = ["pvlib>=0.10"]
+dev = ["pytest>=7", "ruff>=0.5"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 88
+target-version = "py39"
+
+[tool.ruff.lint]
+# Se limita a errores reales: el código heredado usa formato con % y lambdas
+# dentro de bucles, que son estilo y no defectos.
+select = ["E4", "E7", "E9", "F", "W", "B"]
+ignore = [
+    "E501",
+    "B007",
+    "B023",
+    "B904",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = ["E402"]
