@@ -317,3 +317,165 @@ def test_simulate_does_not_modify_input_config():
     assert json.dumps(config, sort_keys=True) == json.dumps(
         snapshot, sort_keys=True
     )
+
+
+# ---------------------------------------------------------------------------
+# Envolvente: suelo y techo
+# ---------------------------------------------------------------------------
+
+def _single_room_config(**overrides):
+    config = copy.deepcopy(engine.DEFAULT_CONFIG)
+    room = copy.deepcopy(config["rooms"][0])
+    room.update(
+        {
+            "name": "TEST",
+            "heater_enabled": True,
+            "dehumidifier_enabled": False,
+            "window_groups": [],
+            "wall_groups": [],
+        }
+    )
+    room.update(overrides)
+    config["rooms"] = [room]
+    config["connections"] = []
+    return config
+
+
+def test_floor_not_against_ground_loses_through_floor_area():
+    config = _single_room_config(
+        floor_against_ground=False, floor_exposed_area=0.0,
+        floor_area=20.0, floor_u=1.5, roof_u=0.0, wall_area=0.0,
+        window_area=0.0,
+    )
+    room = engine.Room(config["rooms"][0])
+
+    assert room.floor_exposed_area_effective() == pytest.approx(20.0)
+    assert room.envelope_ua() == pytest.approx(30.0, rel=1e-6)
+
+
+def test_floor_against_ground_uses_ground_u():
+    config = _single_room_config(
+        floor_against_ground=True, floor_area=20.0, floor_ground_u=0.5,
+        floor_u=1.5, roof_u=0.0, wall_area=0.0, window_area=0.0,
+    )
+    room = engine.Room(config["rooms"][0])
+
+    assert room.floor_exposed_area_effective() == 0.0
+    assert room.envelope_ua() == pytest.approx(10.0, rel=1e-6)
+
+
+def test_roof_area_falls_back_to_floor_area_for_attic():
+    config = _single_room_config(
+        roof_area=0.0, roof_u=0.8, floor_against_ground=True,
+        floor_area=20.0, floor_ground_u=0.0, wall_area=0.0,
+        window_area=0.0,
+    )
+    room = engine.Room(config["rooms"][0])
+
+    assert room.roof_area_effective() == pytest.approx(20.0)
+    assert room.envelope_ua() == pytest.approx(16.0, rel=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Puertas cerradas
+# ---------------------------------------------------------------------------
+
+def test_closed_door_conducts_heat_without_air_flow():
+    psych = engine.Psychrometrics()
+    config = _single_room_config()
+    config["rooms"].append(
+        dict(config["rooms"][0], name="VECINA", heater_enabled=False)
+    )
+
+    room_map = {room["name"]: room for room in map(engine.Room, config["rooms"])}
+    states = {
+        name: engine.create_room_state(room, config, psych)
+        for name, room in room_map.items()
+    }
+    states["TEST"]["temperature"] = 20.0
+    states["VECINA"]["temperature"] = 10.0
+    states["TEST"]["mass_temperature"] = 20.0
+    states["VECINA"]["mass_temperature"] = 10.0
+
+    connection = {
+        "room_a": "TEST", "room_b": "VECINA", "type": "closed",
+        "width_m": 0.82, "height_m": 2.03,
+    }
+
+    engine.exchange_air_between_rooms(
+        room_map, states, [connection], 101325.0, 300.0, config
+    )
+
+    assert states["TEST"]["temperature"] < 20.0
+    assert states["VECINA"]["temperature"] > 10.0
+    assert states["TEST"]["w"] == pytest.approx(states["VECINA"]["w"])
+
+
+# ---------------------------------------------------------------------------
+# Consigna de humedad y perfil horario
+# ---------------------------------------------------------------------------
+
+def test_humidity_target_is_defined_at_target_temperature():
+    psych = engine.Psychrometrics()
+    config = _single_room_config()
+    room = engine.Room(config["rooms"][0])
+
+    target = engine.humidity_control_target(
+        psych, room, dict(config, max_rh_actual=0.0), 12.0, 101325.0, 0
+    )
+
+    assert target == pytest.approx(
+        psych.humidity_ratio(20.0, 60.0, 101325.0), rel=1e-9
+    )
+
+
+def test_humidity_ceiling_limits_target_in_cold_room():
+    psych = engine.Psychrometrics()
+    config = _single_room_config()
+    config["max_rh_actual"] = 70.0
+    room = engine.Room(config["rooms"][0])
+
+    target = engine.humidity_control_target(
+        psych, room, config, 10.0, 101325.0, 0
+    )
+
+    assert target == pytest.approx(
+        psych.humidity_ratio(10.0, 70.0, 101325.0), rel=1e-9
+    )
+
+
+def test_hourly_profile_overrides_target_and_availability():
+    config = _single_room_config()
+    slots = [{} for _ in range(24)]
+    slots[5] = {
+        "target_temperature": 12.0,
+        "target_rh": 45.0,
+        "heater_available": False,
+    }
+    slots[6] = {"target_temperature": 24.0, "heater_available": True}
+    config["rooms"][0]["hourly_profile"] = {"slots": slots}
+
+    result = engine.simulate(config, hours=8)
+
+    rows = result["rooms"]["TEST"]
+
+    assert rows[5]["heat_min"] == pytest.approx(0.0)
+
+    # La consigna de la franja 6 difiere de la global: la estancia se calienta
+    # por encima del objetivo global.
+    assert rows[6]["tin"] > 20.5
+
+
+def test_hourly_profile_is_normalized_to_24_slots():
+    config = _single_room_config()
+    config["rooms"][0]["hourly_profile"] = {
+        "slots": [{"target_rh": "55,5"}, {"heater_available": "si"}]
+    }
+
+    normalized = engine.normalize_config(config)
+    slots = normalized["rooms"][0]["hourly_profile"]["slots"]
+
+    assert len(slots) == 24
+    assert slots[0]["target_rh"] == pytest.approx(55.5)
+    assert slots[1]["heater_available"] is True
+    assert slots[2] == {}

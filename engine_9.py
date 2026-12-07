@@ -89,6 +89,8 @@ DEFAULT_CONFIG = {
     "pressure_pa": 101325.0,
     "target_temperature": 20.0,
     "target_rh": 60.0,
+    # Techo de HR a la temperatura real; 0 lo desactiva.
+    "max_rh_actual": 70.0,
     "initial_temperature": 18.0,
     "initial_rh": 85.0,
     "people": 1,
@@ -334,6 +336,10 @@ DOOR_DEFAULTS = {
         "discharge_coefficient": 0.62
     }
 }
+
+# Transmitancia de una hoja de puerta interior cerrada (W/m²K). Una puerta
+# maciza de 4 cm ronda 2,0; una puerta ligera o con hueco, 2,5-3,0.
+DOOR_LEAF_U = 2.0
 
 SOLAR_ORIENTATIONS = {
     "N": 0.0,
@@ -628,6 +634,35 @@ class Room:
             return value
         return config.get(key, default)
 
+    def hourly_slot(self, hour):
+        """
+        Franja horaria propia de la estancia (0-23).
+
+        Estructura en la configuración:
+            "hourly_profile": {
+                "slots": [ {...}, ... 24 elementos ... ]
+            }
+
+        Cada franja admite target_temperature, target_rh, heater_available,
+        dehumidifier_available y ventilation_available. Un valor ausente o
+        vacío hereda el de la estancia y, si tampoco existe, el global.
+        """
+        profile = self.get("hourly_profile")
+        if not isinstance(profile, dict):
+            return {}
+        slots = profile.get("slots")
+        if not isinstance(slots, list) or len(slots) != 24:
+            return {}
+        slot = slots[int(hour) % 24]
+        return slot if isinstance(slot, dict) else {}
+
+    def hour_param(self, config, key, hour, default=None):
+        """Valor de una franja horaria con herencia estancia -> global."""
+        value = self.hourly_slot(hour).get(key)
+        if value is not None and value != "":
+            return value
+        return self.get_param(config, key, default)
+
     def volume(self):
         """Volumen de una estancia en m³."""
         return max(0.1, float(self["height"]) * float(self["floor_area"]))
@@ -648,6 +683,40 @@ class Room:
                 for group in groups
             )
         return max(0.0, float(self.get("window_area", 0.0)))
+
+    def floor_ground_area(self):
+        """Superficie de suelo en contacto con el terreno (m²)."""
+        if not bool(self.get("floor_against_ground", True)):
+            return 0.0
+        return max(0.0, float(self.get("floor_area", 0.0) or 0.0))
+
+    def floor_exposed_area_effective(self):
+        """
+        Superficie de forjado en contacto con el aire exterior (m²).
+
+        Si la estancia no está en contacto con el terreno, el forjado da a una
+        estancia no calefactada o al exterior, que se asimila al aire exterior.
+        Cuando no se indica un área expuesta concreta se usa la superficie en
+        planta completa, que es el caso habitual.
+        """
+        if bool(self.get("floor_against_ground", True)):
+            return 0.0
+        area = max(0.0, float(self.get("floor_exposed_area", 0.0) or 0.0))
+        if area > 0.0:
+            return area
+        return max(0.0, float(self.get("floor_area", 0.0) or 0.0))
+
+    def roof_area_effective(self):
+        """
+        Superficie de techo que separa del aire exterior o de un desván (m²).
+
+        Si el techo da a un desván no acondicionado se asimila al exterior.
+        Cuando no se indica un área de cubierta se usa la superficie en planta.
+        """
+        area = max(0.0, float(self.get("roof_area", 0.0) or 0.0))
+        if area > 0.0:
+            return area
+        return max(0.0, float(self.get("floor_area", 0.0) or 0.0))
 
     def wall_panels(self):
         """Devuelve las superficies de muro exterior y sus U/orientaciones."""
@@ -697,16 +766,14 @@ class Room:
         floor_u_exposed = max(0.0, float(self.get("floor_u", 0.0)))
         ground_u_raw = self.get("floor_ground_u")
         floor_u_ground = floor_u_exposed if ground_u_raw in (None, "") else max(0.0, float(ground_u_raw))
-        ua_floor_ground = (
-            max(0.0, float(self.get("floor_area", 0.0))) * floor_u_ground
-            if bool(self.get("floor_against_ground", True)) else 0.0
-        )
-        ua_floor_exposed = max(0.0, float(self.get("floor_exposed_area", 0.0))) * floor_u_exposed
+        ua_floor_ground = self.floor_ground_area() * floor_u_ground
+        ua_floor_exposed = self.floor_exposed_area_effective() * floor_u_exposed
+        ua_roof = self.roof_area_effective() * max(0.0, float(self.get("roof_u", 0.0)))
 
         return (
             self.window_area_total() * max(0.0, float(self.get("window_u", 0.0)))
             + ua_wall
-            + max(0.0, float(self.get("roof_area", 0.0))) * max(0.0, float(self.get("roof_u", 0.0)))
+            + ua_roof
             + ua_floor_ground
             + ua_floor_exposed
         )
@@ -976,16 +1043,15 @@ class Room:
 
         # Temperatura del terreno (amortiguada respecto al aire exterior)
         t_ground = float(config.get("ground_temperature", 0.65 * 14.0 + 0.35 * tout))
-        floor_on_ground = bool(self.get("floor_against_ground", True))
         t_floor_ground = t_ground
         t_floor_exposed = tout
 
         floor_u = max(0.0, float(self.get("floor_u", 0.0)))
         ground_u_raw = self.get("floor_ground_u")
         ground_u = floor_u if ground_u_raw in (None, "") else max(0.0, float(ground_u_raw))
-        ua_floor_ground = max(0.0, float(self.get("floor_area", 0.0))) * ground_u if floor_on_ground else 0.0
-        ua_floor_exposed = max(0.0, float(self.get("floor_exposed_area", 0.0))) * floor_u
-        ua_roof = max(0.0, float(self.get("roof_area", 0.0))) * max(0.0, float(self.get("roof_u", 0.0)))
+        ua_floor_ground = self.floor_ground_area() * ground_u
+        ua_floor_exposed = self.floor_exposed_area_effective() * floor_u
+        ua_roof = self.roof_area_effective() * max(0.0, float(self.get("roof_u", 0.0)))
         ua_win = self.window_area_total() * max(0.0, float(self.get("window_u", 0.0)))
 
         ua_env = ua_wall + ua_roof + ua_floor_ground + ua_floor_exposed + ua_win
@@ -1030,7 +1096,7 @@ class Room:
 
         surfaces = [
             ("glass", self.window_area_total(), max(0.0, float(self.get("window_u", 0.0))), tout),
-            ("roof", max(0.0, float(self.get("roof_area", 0.0))), max(0.0, float(self.get("roof_u", 0.0))), t_roof_ext)
+            ("roof", self.roof_area_effective(), max(0.0, float(self.get("roof_u", 0.0))), t_roof_ext)
         ]
         for wall_area, wall_u, wall_t_ext in wall_conditions:
             surfaces.append(("wall", wall_area, wall_u, wall_t_ext))
@@ -1038,10 +1104,12 @@ class Room:
         floor_u_exposed = max(0.0, float(self.get("floor_u", 0.0)))
         ground_u_raw = self.get("floor_ground_u")
         floor_u_ground = floor_u_exposed if ground_u_raw in (None, "") else max(0.0, float(ground_u_raw))
-        if bool(self.get("floor_against_ground", True)):
-            surfaces.append(("floor_ground", max(0.0, float(self.get("floor_area", 0.0))), floor_u_ground, t_floor_ext))
-        if float(self.get("floor_exposed_area", 0.0)) > 0.0:
-            surfaces.append(("floor_exposed", max(0.0, float(self.get("floor_exposed_area", 0.0))), floor_u_exposed, tout))
+        ground_area = self.floor_ground_area()
+        if ground_area > 0.0:
+            surfaces.append(("floor_ground", ground_area, floor_u_ground, t_floor_ext))
+        exposed_area = self.floor_exposed_area_effective()
+        if exposed_area > 0.0:
+            surfaces.append(("floor_exposed", exposed_area, floor_u_exposed, tout))
 
         min_t_si = t_air
         total_cond_rate_kg_s = 0.0
@@ -2189,10 +2257,59 @@ def exact_2node_thermal_step(t_air0, t_mass0, tout, ua_env_vent, ua_int,
 
     return y_air / math.sqrt(ca), y_mass / math.sqrt(cm)
 
+def humidity_control_target(psych, room, config, t_air, pressure, hour=0):
+    """
+    Humedad absoluta de consigna para el control de equipos (kg/kg).
+
+    La consigna de HR se define a la temperatura objetivo: es la humedad que
+    debe tener el aire cuando la estancia alcanza su temperatura de consigna.
+    Así, una estancia fría conserva la misma humedad absoluta y su HR relativa
+    sube, que es lo que ocurre físicamente al enfriar un volumen cerrado.
+
+    Sobre esa consigna se aplica un techo de HR a la temperatura real
+    (max_rh_actual, 70 % por defecto) para limitar el riesgo de moho y
+    condensación cuando la estancia no alcanza su temperatura objetivo.
+    Se toma el criterio más exigente de los dos.
+    """
+    target_t = float(room.hour_param(
+        config, "target_temperature", hour, config.get("target_temperature", 20.0)
+    ))
+    target_rh = float(room.hour_param(
+        config, "target_rh", hour, config.get("target_rh", 60.0)
+    ))
+    w_target = psych.humidity_ratio(target_t, target_rh, pressure)
+
+    ceiling_rh = config.get("max_rh_actual", DEFAULT_CONFIG.get("max_rh_actual", 70.0))
+    try:
+        ceiling_rh = float(ceiling_rh)
+    except (TypeError, ValueError):
+        ceiling_rh = 0.0
+    if ceiling_rh > 0.0:
+        w_ceiling = psych.humidity_ratio(t_air, min(100.0, ceiling_rh), pressure)
+        if w_ceiling < w_target:
+            w_target = w_ceiling
+    return w_target
+
+
+def rh_equivalent_at(w_target, t_air, psych, pressure):
+    """HR relativa (%) que corresponde a una humedad absoluta a T real."""
+    w_sat = psych.saturation_humidity_ratio(t_air, pressure)
+    if w_sat <= 1e-9:
+        return 100.0
+    return max(0.0, min(100.0, 100.0 * w_target / w_sat))
+
+
 def ventilation_control_ach(w_inside, w_outside, w_target,
                             ach_already_applied, ach_max, enabled):
     """ACH automático adicional; el máximo no recorta la ventilación natural de ventana."""
     if not enabled or w_inside <= w_target or w_outside >= w_inside:
+        return 0.0
+    # Ventilar solo sirve si el aire exterior es más seco que la consigna.
+    # Si no puede alcanzarla, abrir la ventana únicamente enfriaría la estancia.
+    if w_outside >= w_target:
+        return 0.0
+    # Sin diferencia apreciable de humedad absoluta la ventilación no seca.
+    if (w_inside - w_outside) < 5e-4:
         return 0.0
     return max(0.0, float(ach_max) - max(0.0, float(ach_already_applied)))
 
@@ -2203,19 +2320,21 @@ def calculate_room_ventilation(room, state, config, weather, psych, pressure):
     win = max(0.0, float(state["w"]))
     tout = float(weather["temperature"])
     wout = psych.humidity_ratio(tout, float(weather["rh"]), pressure)
-    target_w = psych.humidity_ratio(
-        float(config["target_temperature"]), float(config["target_rh"]), pressure
-    )
+    hour = int(weather.get("hour", 0))
+    target_w = humidity_control_target(psych, room, config, tin, pressure, hour)
     volume = max(0.1, float(state.get("volume", room.volume())))
     ach_base = room.effective_base_ach(
         tin, tout, float(weather.get("wind_speed_m_s", 0.0))
     )
     q_window = room.window_airflow(weather, t_indoor=tin)
     ach_window = q_window / volume
+    ventilation_available = bool(room.hour_param(
+        config, "ventilation_available", hour, True
+    ))
     ach_auto = ventilation_control_ach(
         win, wout, target_w, ach_base + ach_window,
         max(0.0, float(config.get("ventilation_max_ach", 2.0))),
-        bool(config.get("ventilation_control", True))
+        bool(config.get("ventilation_control", True)) and ventilation_available
     )
     ach_total = ach_base + ach_window + ach_auto
     return {
@@ -2531,6 +2650,16 @@ def exchange_air_between_rooms(room_map, states, connections, pressure, dt_s, co
             total_mdot[b_name] += m_dot
 
         ua_part = max(0.0, float(conn.get("partition_ua_w_k", 0.0)))
+
+        # Una puerta cerrada no tiene caudal de aire, pero sí conduce calor a
+        # través de la hoja. Antes solo se modelaba si el JSON traía
+        # partition_ua_w_k, de modo que una puerta cerrada no transfería nada.
+        if ua_part <= 0.0 and conn.get("type") == "closed":
+            door_defaults = DOOR_DEFAULTS["open"]
+            door_width = max(0.0, float(conn.get("width_m", door_defaults["width_m"])))
+            door_height = max(0.0, float(conn.get("height_m", door_defaults["height_m"])))
+            door_u = max(0.0, float(conn.get("door_u_w_m2k", DOOR_LEAF_U)))
+            ua_part = door_u * door_width * door_height
         total_partition_ua[a_name] += ua_part
         total_partition_ua[b_name] += ua_part
 
@@ -2548,7 +2677,7 @@ def exchange_air_between_rooms(room_map, states, connections, pressure, dt_s, co
         if total_mdot[name] > 0.0:
             flow_scale[name] = min(
                 1.0,
-                0.45 * st["dry_air_kg"] / (total_mdot[name] * dt_s)
+                0.90 * st["dry_air_kg"] / (total_mdot[name] * dt_s)
             )
         else:
             flow_scale[name] = 1.0
@@ -2556,7 +2685,7 @@ def exchange_air_between_rooms(room_map, states, connections, pressure, dt_s, co
         if total_partition_ua[name] > 0.0:
             conduction_scale[name] = min(
                 1.0,
-                0.45 * st["air_capacity"] /
+                0.90 * st["air_capacity"] /
                 (total_partition_ua[name] * dt_s)
             )
         else:
@@ -2585,11 +2714,14 @@ def exchange_air_between_rooms(room_map, states, connections, pressure, dt_s, co
             moisture_capacity_a = a["dry_air_kg"] * buffer_a
             moisture_capacity_b = b["dry_air_kg"] * buffer_b
 
-            transferred_water_kg = (
-                m_dot_eff * dt_s * (b["w"] - a["w"])
-            )
-            delta_w[a_name] += transferred_water_kg / moisture_capacity_a
-            delta_w[b_name] -= transferred_water_kg / moisture_capacity_b
+            # Transporte de vapor con solución exacta de dos nodos: el
+            # resultado es una mezcla exponencial, no un incremento lineal.
+            k_a = m_dot_eff / moisture_capacity_a
+            k_b = m_dot_eff / moisture_capacity_b
+            k_sum = k_a + k_b
+            decay_w = -math.expm1(-k_sum * dt_s) if k_sum > 1e-12 else 0.0
+            delta_w[a_name] += (b["w"] - a["w"]) * k_a / k_sum * decay_w
+            delta_w[b_name] -= (b["w"] - a["w"]) * k_b / k_sum * decay_w
 
             # Transporte de calor sensible asociado al aire intercambiado.
             w_mean = 0.5 * (a["w"] + b["w"])
@@ -2597,12 +2729,14 @@ def exchange_air_between_rooms(room_map, states, connections, pressure, dt_s, co
                 Psychrometrics.CP_AIR
                 + Psychrometrics.CP_VAPOUR * w_mean
             )
-            sensible_energy_j = (
-                m_dot_eff * cp_moist * dt_s
-                * (b["temperature"] - a["temperature"])
-            )
-            delta_t[a_name] += sensible_energy_j / a["air_capacity"]
-            delta_t[b_name] -= sensible_energy_j / b["air_capacity"]
+            c_a = a["air_capacity"]
+            c_b = b["air_capacity"]
+            k_a = m_dot_eff * cp_moist / c_a
+            k_b = m_dot_eff * cp_moist / c_b
+            k_sum = k_a + k_b
+            decay_t = -math.expm1(-k_sum * dt_s) if k_sum > 1e-12 else 0.0
+            delta_t[a_name] += (b["temperature"] - a["temperature"]) * k_a / k_sum * decay_t
+            delta_t[b_name] -= (b["temperature"] - a["temperature"]) * k_b / k_sum * decay_t
 
         # Conducción térmica a través del tabique interior compartido: también se acumula sobre la fotografía.
         if ua_part > 0.0:
@@ -2610,12 +2744,12 @@ def exchange_air_between_rooms(room_map, states, connections, pressure, dt_s, co
                 conduction_scale[a_name],
                 conduction_scale[b_name]
             )
-            energy_j = (
-                ua_part * scale * dt_s
-                * (b["temperature"] - a["temperature"])
-            )
-            delta_t[a_name] += energy_j / a["air_capacity"]
-            delta_t[b_name] -= energy_j / b["air_capacity"]
+            k_a = ua_part * scale / a["air_capacity"]
+            k_b = ua_part * scale / b["air_capacity"]
+            k_sum = k_a + k_b
+            decay_c = -math.expm1(-k_sum * dt_s) if k_sum > 1e-12 else 0.0
+            delta_t[a_name] += (b["temperature"] - a["temperature"]) * k_a / k_sum * decay_c
+            delta_t[b_name] -= (b["temperature"] - a["temperature"]) * k_b / k_sum * decay_c
 
     # Aplicación simultánea: ninguna conexión ve el resultado de otra.
     for name, state in states.items():
@@ -2700,16 +2834,24 @@ def simulate_room_substep(room, state, config, weather, psych, hour, dt_s):
         float(state.get("ua_internal", room.internal_coupling_ua(config)))
     )
 
-    target_temperature = float(config["target_temperature"])
-    target_rh = float(config["target_rh"])
-    target_w = psych.humidity_ratio(target_temperature, target_rh, pressure)
+    # Consignas de la franja horaria (herencia estancia -> global).
+    target_temperature = float(room.hour_param(
+        config, "target_temperature", hour, config["target_temperature"]
+    ))
+    # Consigna en humedad absoluta definida a la temperatura objetivo, con
+    # techo de HR a la temperatura real.
+    target_w = humidity_control_target(psych, room, config, t_air, pressure, hour)
 
-    # 1. Equipos de la estancia
+    # 1. Equipos de la estancia, con disponibilidad horaria
     heater_enabled = bool(
-        room.get_param(config, "heater_enabled", False)
+        room.hour_param(config, "heater_enabled", hour, False)
+    ) and bool(
+        room.hour_param(config, "heater_available", hour, True)
     )
     dehumidifier_enabled = bool(
-        room.get_param(config, "dehumidifier_enabled", False)
+        room.hour_param(config, "dehumidifier_enabled", hour, False)
+    ) and bool(
+        room.hour_param(config, "dehumidifier_available", hour, True)
     )
     heater_kw = max(
         0.0, float(room.get_param(config, "heater_kw", 0.0))
@@ -4176,6 +4318,7 @@ def _ensure_room_defaults(rooms):
         room.setdefault("window_open_ratio", 0.5)
         room.setdefault("window_open_height", 1.2)
         room.setdefault("window_ventilation_mode", "single_sided")
+        room.setdefault("hourly_profile", {"slots": [{} for _ in range(24)]})
 
 ROOM_NUMERIC_KEYS = (
     "height", "floor_area", "window_area", "wall_area", "roof_area",
@@ -4209,6 +4352,57 @@ def _to_number(value):
             raise ValueError("valor vacío")
 
     return float(value)
+
+
+HOURLY_NUMERIC_KEYS = ("target_temperature", "target_rh")
+HOURLY_BOOLEAN_KEYS = (
+    "heater_available", "dehumidifier_available", "ventilation_available",
+)
+
+
+def normalize_hourly_profile(profile):
+    """
+    Normaliza el perfil horario de una estancia a 24 franjas.
+
+    Cada franja es un diccionario con cero o más de estas claves:
+    target_temperature, target_rh, heater_available,
+    dehumidifier_available y ventilation_available. Los valores vacíos se
+    eliminan para que la herencia estancia -> global funcione.
+    """
+    slots = []
+    if isinstance(profile, dict):
+        raw = profile.get("slots")
+        if isinstance(raw, list):
+            slots = raw
+    elif isinstance(profile, list):
+        slots = profile
+
+    clean = []
+    for index in range(24):
+        slot = slots[index] if index < len(slots) else {}
+        item = {}
+        if isinstance(slot, dict):
+            for key in HOURLY_NUMERIC_KEYS:
+                value = slot.get(key)
+                if value in (None, ""):
+                    continue
+                try:
+                    item[key] = _to_number(value)
+                except (TypeError, ValueError):
+                    raise ValueError(
+                        "Franja horaria %d con valor no numérico en %s: %r"
+                        % (index, key, value)
+                    )
+            for key in HOURLY_BOOLEAN_KEYS:
+                value = slot.get(key)
+                if value in (None, ""):
+                    continue
+                if isinstance(value, str):
+                    item[key] = value.strip().lower() in ("1", "true", "si", "sí", "yes", "x")
+                else:
+                    item[key] = bool(value)
+        clean.append(item)
+    return {"slots": clean}
 
 
 def normalize_room(room):
@@ -4272,6 +4466,10 @@ def normalize_room(room):
         data["window_groups"] = [
             dict(group) for group in window_groups if isinstance(group, dict)
         ]
+
+    data["hourly_profile"] = normalize_hourly_profile(
+        data.get("hourly_profile")
+    )
 
     _ensure_room_defaults([data])
     return data

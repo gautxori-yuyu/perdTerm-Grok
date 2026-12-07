@@ -63,8 +63,15 @@ PARAMETER_TIPS = {
 
     "target_rh":
         "Humedad relativa de consigna a la temperatura objetivo. "
-        "Se transforma en una humedad específica de referencia "
-        "que permanece constante durante la simulación.",
+        "Se transforma en una humedad específica de referencia que no cambia "
+        "durante la simulación: si la estancia está más fría que su consigna, "
+        "su HR real será mayor que este valor.",
+
+    "max_rh_actual":
+        "Techo de humedad relativa medido a la temperatura real de la "
+        "estancia. Evita que el aire, siendo correcto en humedad absoluta, "
+        "alcance valores de moho cuando la estancia no llega a su temperatura "
+        "de consigna. 0 desactiva el techo.",
 
     "thermal_mass_j_m2k":
         "Inercia térmica de la estancia. Capacidad térmica efectiva "
@@ -846,7 +853,8 @@ class App:
                 ("initial_temperature", "Temperatura inicial (°C)", "float"),
                 ("initial_rh", "Humedad relativa inicial (%)", "float"),
                 ("target_temperature", "Consigna de temperatura (°C)", "float"),
-                ("target_rh", "Consigna de humedad relativa (%)", "float")
+                ("target_rh", "Consigna de humedad relativa (%)", "float"),
+                ("max_rh_actual", "Techo de HR a la temperatura real (%; 0 = sin techo)", "float")
             ]
         )
 
@@ -1506,6 +1514,120 @@ class App:
             var.trace_add("write", self._invalidate_simulation)
 
         # ------------------------------------------------------------------
+        # PERFIL HORARIO: CONSIGNAS Y DISPONIBILIDAD DE EQUIPOS
+        #
+        # Una franja por hora (0-23). Un valor vacío hereda la consigna de la
+        # estancia y, si tampoco existe, la de Configuración general. Así el
+        # equipo puede limitarse a las horas en que realmente se usa.
+        # ------------------------------------------------------------------
+
+        self.room_hourly_profile = [{} for _ in range(24)]
+
+        hourly_frame = self._add_room_group(
+            "Perfil horario por estancia (0-23)", wide=True
+        )
+
+        ttk.Label(
+            hourly_frame,
+            text=(
+                "Sin valor: hereda la consigna de la estancia o, en su "
+                "defecto, la general."
+            )
+        ).grid(row=0, column=0, columnspan=3, sticky="w", padx=6, pady=(4, 2))
+
+        hourly_cols = ("hora", "temp", "rh", "calef", "deshum", "ventil")
+
+        self.hourly_tree = ttk.Treeview(
+            hourly_frame,
+            columns=hourly_cols,
+            show="headings",
+            height=8,
+            selectmode="browse"
+        )
+
+        for col, heading, width in [
+            ("hora", "Hora", 55),
+            ("temp", "T objetivo (°C)", 105),
+            ("rh", "HR objetivo (%)", 105),
+            ("calef", "Calefacción", 90),
+            ("deshum", "Deshumidificador", 110),
+            ("ventil", "Ventilación", 90),
+        ]:
+            self.hourly_tree.heading(col, text=heading)
+            self.hourly_tree.column(
+                col, width=width, anchor="center", stretch=True
+            )
+
+        self.hourly_tree.grid(
+            row=1, column=0, columnspan=3, sticky="ew", padx=6, pady=4
+        )
+        self.hourly_tree.bind(
+            "<<TreeviewSelect>>", self._on_hourly_slot_selected
+        )
+
+        self.hourly_hour_var = tk.StringVar(value="00")
+        self.hourly_temp_var = tk.StringVar(value="")
+        self.hourly_rh_var = tk.StringVar(value="")
+        self.hourly_heater_var = tk.BooleanVar(value=False)
+        self.hourly_dehum_var = tk.BooleanVar(value=False)
+        self.hourly_vent_var = tk.BooleanVar(value=False)
+
+        hourly_edit = ttk.Frame(hourly_frame)
+        hourly_edit.grid(
+            row=2, column=0, columnspan=3, sticky="ew", padx=6, pady=4
+        )
+
+        ttk.Label(hourly_edit, text="Hora:").pack(side="left", padx=2)
+        ttk.Combobox(
+            hourly_edit,
+            textvariable=self.hourly_hour_var,
+            values=tuple("%02d" % h for h in range(24)),
+            state="readonly",
+            width=4
+        ).pack(side="left", padx=3)
+
+        ttk.Label(hourly_edit, text="T (°C):").pack(side="left", padx=2)
+        ttk.Entry(
+            hourly_edit, textvariable=self.hourly_temp_var, width=7
+        ).pack(side="left", padx=3)
+
+        ttk.Label(hourly_edit, text="HR (%):").pack(side="left", padx=2)
+        ttk.Entry(
+            hourly_edit, textvariable=self.hourly_rh_var, width=7
+        ).pack(side="left", padx=3)
+
+        ttk.Checkbutton(
+            hourly_edit, text="Calef.", variable=self.hourly_heater_var
+        ).pack(side="left", padx=3)
+        ttk.Checkbutton(
+            hourly_edit, text="Deshum.", variable=self.hourly_dehum_var
+        ).pack(side="left", padx=3)
+        ttk.Checkbutton(
+            hourly_edit, text="Ventil.", variable=self.hourly_vent_var
+        ).pack(side="left", padx=3)
+
+        hourly_btn_row = ttk.Frame(hourly_frame)
+        hourly_btn_row.grid(
+            row=3, column=0, columnspan=3, sticky="ew", padx=6, pady=(2, 6)
+        )
+
+        ttk.Button(
+            hourly_btn_row,
+            text="Guardar franja",
+            command=self._apply_hourly_slot
+        ).pack(side="left", padx=3)
+        ttk.Button(
+            hourly_btn_row,
+            text="Heredar (vaciar franja)",
+            command=self._clear_hourly_slot
+        ).pack(side="left", padx=3)
+        ttk.Button(
+            hourly_btn_row,
+            text="Vaciar las 24 horas",
+            command=self._clear_all_hourly_slots
+        ).pack(side="left", padx=3)
+
+        # ------------------------------------------------------------------
         # MUROS EXTERIORES POR FACHADA
         # ------------------------------------------------------------------
 
@@ -2098,6 +2220,18 @@ class App:
                 % total_area
             )
 
+            profile = room.get("hourly_profile") or {}
+            slots = profile.get("slots") if isinstance(profile, dict) else None
+
+            self.room_hourly_profile = [
+                dict(slots[index]) if isinstance(slots, list)
+                and index < len(slots) and isinstance(slots[index], dict)
+                else {}
+                for index in range(24)
+            ]
+
+            self._refresh_hourly_tree()
+
             self.room_heater_enabled_var.set(
                 bool(room.get("heater_enabled", False))
             )
@@ -2138,6 +2272,115 @@ class App:
 
         finally:
             self._suspend_invalidation = False
+
+    def _refresh_hourly_tree(self):
+        """Vuelca el perfil horario de la estancia en la tabla de 24 franjas."""
+        if not hasattr(self, "hourly_tree"):
+            return
+
+        for item in self.hourly_tree.get_children():
+            self.hourly_tree.delete(item)
+
+        for hour, slot in enumerate(self.room_hourly_profile):
+            def text(key, fmt="%.1f"):
+                value = slot.get(key)
+                return "" if value in (None, "") else fmt % float(value)
+
+            def flag(key):
+                if key not in slot:
+                    return "Hereda"
+                return "Sí" if slot.get(key) else "No"
+
+            self.hourly_tree.insert(
+                "", "end", iid=str(hour),
+                values=(
+                    "%02d:00" % hour,
+                    text("target_temperature"),
+                    text("target_rh"),
+                    flag("heater_available"),
+                    flag("dehumidifier_available"),
+                    flag("ventilation_available"),
+                )
+            )
+
+    def _on_hourly_slot_selected(self, event=None):
+        selection = self.hourly_tree.selection()
+
+        if not selection:
+            return
+
+        hour = int(selection[0])
+        slot = self.room_hourly_profile[hour]
+
+        self.hourly_hour_var.set("%02d" % hour)
+        self.hourly_temp_var.set(
+            "" if slot.get("target_temperature") in (None, "")
+            else str(slot["target_temperature"])
+        )
+        self.hourly_rh_var.set(
+            "" if slot.get("target_rh") in (None, "")
+            else str(slot["target_rh"])
+        )
+        self.hourly_heater_var.set(bool(slot.get("heater_available", False)))
+        self.hourly_dehum_var.set(
+            bool(slot.get("dehumidifier_available", False))
+        )
+        self.hourly_vent_var.set(bool(slot.get("ventilation_available", False)))
+
+    def _hourly_slot_from_fields(self, hour):
+        """Construye la franja a partir de los campos del editor."""
+        slot = {}
+
+        temp_text = self.hourly_temp_var.get().strip()
+        rh_text = self.hourly_rh_var.get().strip()
+
+        if temp_text:
+            temp = self._to_float(temp_text)
+
+            if temp < -30.0 or temp > 50.0:
+                raise ValueError("La temperatura objetivo está fuera de rango.")
+
+            slot["target_temperature"] = temp
+
+        if rh_text:
+            rh = self._to_float(rh_text)
+
+            if rh < 5.0 or rh > 100.0:
+                raise ValueError("La HR objetivo debe estar entre 5 y 100 %.")
+
+            slot["target_rh"] = rh
+
+        slot["heater_available"] = bool(self.hourly_heater_var.get())
+        slot["dehumidifier_available"] = bool(self.hourly_dehum_var.get())
+        slot["ventilation_available"] = bool(self.hourly_vent_var.get())
+
+        return slot
+
+    def _apply_hourly_slot(self):
+        try:
+            hour = int(self.hourly_hour_var.get())
+            self.room_hourly_profile[hour] = self._hourly_slot_from_fields(hour)
+            self._refresh_hourly_tree()
+            self.hourly_tree.selection_set(str(hour))
+            self._invalidate_simulation()
+        except Exception as exc:
+            messagebox.showerror("Perfil horario", str(exc))
+
+    def _clear_hourly_slot(self):
+        hour = int(self.hourly_hour_var.get())
+        self.room_hourly_profile[hour] = {}
+        self.hourly_temp_var.set("")
+        self.hourly_rh_var.set("")
+        self.hourly_heater_var.set(False)
+        self.hourly_dehum_var.set(False)
+        self.hourly_vent_var.set(False)
+        self._refresh_hourly_tree()
+        self._invalidate_simulation()
+
+    def _clear_all_hourly_slots(self):
+        self.room_hourly_profile = [{} for _ in range(24)]
+        self._refresh_hourly_tree()
+        self._invalidate_simulation()
 
     def _sync_wall_u_field(self):
         """Refleja en el formulario la U media ponderada de los paños."""
@@ -2409,6 +2652,10 @@ class App:
             data["dehumidifier_enabled"] = bool(
                 self.room_dehumidifier_enabled_var.get()
             )
+
+            data["hourly_profile"] = {
+                "slots": copy.deepcopy(self.room_hourly_profile)
+            }
 
             # Grupos de muros: el motor calcula cada paño con su propia
             # orientación y transmitancia. wall_area/wall_u se mantienen
@@ -3370,16 +3617,13 @@ class App:
             self.weather_tree.delete(item)
 
         rows = self.cfg.get("weather", [])
-        timestamps = self.cfg.get("weather_times", [])
 
         for idx, row in enumerate(rows):
 
             fields = weather_row_editable(row)
 
-            if idx < len(timestamps):
-                time_label = str(timestamps[idx])
-            else:
-                time_label = "%02d:00" % int(fields["hour"] % 24)
+            # En la celda solo se muestra la hora, no la fecha completa.
+            time_label = "%02d:00" % int(fields["hour"] % 24)
 
             self.weather_tree.insert(
                 "",
@@ -4001,13 +4245,12 @@ class App:
         )
 
         for row in rows:
-            weather_time = row.get("time")
-            if weather_time:
-                hour_label = str(weather_time).replace("T", " ")[:16]
-            elif row.get("weather_hour") is not None:
-                hour_label = "%02d:00" % int(row.get("weather_hour"))
+            if row.get("weather_hour") is not None:
+                hour_label = "%02d:00" % (int(row.get("weather_hour")) % 24)
+            elif row.get("hour") is not None:
+                hour_label = "%02d:00" % (int(row.get("hour")) % 24)
             else:
-                hour_label = "%02d" % int(row.get("hour", 0))
+                hour_label = "--"
             txt += row_format % (
                 hour_label,
                 row.get("tout", 0),
@@ -4097,20 +4340,34 @@ class App:
             # Etiquetas horarias independientes de las posiciones.
             x_labels = []
 
+            day_label = None
+
             for i, row in enumerate(rows):
 
+                # En el eje X solo se muestra la hora. La fecha, si existe,
+                # se utiliza en el título del gráfico.
                 stamp = row.get("time")
 
-                if stamp:
-                    label = str(stamp).replace("T", " ")[:16]
+                if stamp and day_label is None:
+                    day_label = str(stamp).replace("T", " ")[:10]
 
-                elif row.get("weather_hour") is not None:
-                    label = "%02d:00" % int(row["weather_hour"])
+                if row.get("weather_hour") is not None:
+                    hour_value = int(row["weather_hour"])
+
+                elif row.get("hour") is not None:
+                    hour_value = int(row["hour"])
+
+                elif stamp:
+                    try:
+                        hour_value = int(str(stamp)[11:13])
+
+                    except (TypeError, ValueError):
+                        hour_value = i
 
                 else:
-                    label = "%02d" % int(row.get("hour", i))
+                    hour_value = i
 
-                x_labels.append(label)
+                x_labels.append("%02d:00" % (hour_value % 24))
 
             # Conversión segura de valores numéricos.
             # Evita que un None o un texto accidental interrumpa el gráfico.
@@ -4144,13 +4401,14 @@ class App:
             )
 
             fig.subplots_adjust(
-                bottom=0.30,
-                top=0.94,
+                bottom=0.34,
+                top=0.90,
                 left=0.09,
                 right=0.90
             )
 
             ax = fig.add_subplot(111)
+            self._last_figure = fig
 
             # ----------------------------------------------------------
             # 3. TEMPERATURAS
@@ -4223,8 +4481,19 @@ class App:
             )
 
             ax.set_xlabel(
-                "Hora meteorológica local",
+                "Hora",
                 fontsize=8
+            )
+
+            chart_title = "Temperatura y humedad previstas"
+
+            if day_label:
+                chart_title += " para el día %s" % day_label
+
+            ax.set_title(
+                chart_title,
+                fontsize=9.5,
+                pad=8
             )
 
             ax.set_xlim(
@@ -4328,35 +4597,64 @@ class App:
                 for r in rows
             ]
 
-            bar_width = 0.22
-            bar_offset = 0.24
+            # Condensación: la altura de la barra es la proporción de agua
+            # condensada en esa hora respecto al total del periodo. Si hay
+            # condensación, la barra siempre deja una marca visible.
+            cond_g = [
+                max(0.0, numeric_value(r, "condensate_kg")) * 1000.0
+                for r in rows
+            ]
 
-            # Las tres series utilizan posiciones numéricas.
+            cond_total = sum(cond_g)
+
+            cond_h = []
+
+            for grams in cond_g:
+
+                if grams <= 0.0 or cond_total <= 0.0:
+                    cond_h.append(0.0)
+
+                else:
+                    proportion = grams / cond_total
+                    cond_h.append(max(1.2, 18.0 * proportion))
+
+            bar_width = 0.16
+
+            # Las cuatro series utilizan posiciones numéricas.
             b_heat = ax_rh.bar(
-                [pos - bar_offset for pos in x],
+                [pos - 0.27 for pos in x],
                 heat_h,
                 width=bar_width,
                 color="#e53935",
-                alpha=0.24,
-                label="Calef."
+                alpha=0.30,
+                label="Calef. (min)"
             )
 
             b_dehum = ax_rh.bar(
-                x,
+                [pos - 0.09 for pos in x],
                 dehum_h,
                 width=bar_width,
                 color="#1e88e5",
-                alpha=0.24,
-                label="Deshum."
+                alpha=0.30,
+                label="Deshum. (min)"
             )
 
             b_vent = ax_rh.bar(
-                [pos + bar_offset for pos in x],
+                [pos + 0.09 for pos in x],
                 vent_h,
                 width=bar_width,
                 color="#43a047",
-                alpha=0.24,
-                label="Ventil."
+                alpha=0.30,
+                label="Ventil. (min)"
+            )
+
+            b_cond = ax_rh.bar(
+                [pos + 0.27 for pos in x],
+                cond_h,
+                width=bar_width,
+                color="#00838f",
+                alpha=0.55,
+                label="Condensado (% del total)"
             )
 
             # ----------------------------------------------------------
@@ -4373,7 +4671,8 @@ class App:
                 l_rh,
                 b_heat,
                 b_dehum,
-                b_vent
+                b_vent,
+                b_cond
             ]
 
             labels = [
@@ -4385,8 +4684,8 @@ class App:
                 artists,
                 labels,
                 loc="upper center",
-                bbox_to_anchor=(0.5, -0.20),
-                ncol=5,
+                bbox_to_anchor=(0.5, -0.28),
+                ncol=6,
                 fontsize=7.5,
                 frameon=True,
                 handlelength=1.6,
@@ -4441,6 +4740,87 @@ class App:
                     leg_handle,
                     leg_text
                 )
+
+            # ----------------------------------------------------------
+            # 7. VALORES AL PASAR EL RATÓN
+            # ----------------------------------------------------------
+
+            def series_values(*keys):
+                return [numeric_value(r, *keys) for r in rows]
+
+            hover_series = [
+                ("T aire", series_values("tin_avg", "tin"), "°C", "#1f77b4"),
+                ("T masa", series_values("mass_temperature_avg", "mass_temperature", "tin"), "°C", "#ff7f0e"),
+                ("T exterior", series_values("tout"), "°C", "#2ca02c"),
+                ("Punto de rocío", series_values("dew"), "°C", "#d62728"),
+                ("T bulbo húmedo", series_values("wet_bulb_c"), "°C", "#9467bd"),
+                ("T superficial mín.", series_values("surface"), "°C", "#8c564b"),
+                ("HR interior", series_values("rh_avg", "rh"), "%", "#6a1b9a"),
+            ]
+
+            hover_minutes = {
+                "Calefacción": series_values("heat_min"),
+                "Deshumidificador": series_values("dehum_min"),
+                "Ventilación": series_values("vent_min"),
+            }
+
+            annot = ax.annotate(
+                "",
+                xy=(0, 0),
+                xytext=(14, 14),
+                textcoords="offset points",
+                bbox=dict(
+                    boxstyle="round,pad=0.45",
+                    facecolor="#fffdf5",
+                    edgecolor="#808080",
+                    alpha=0.96
+                ),
+                fontsize=7.5,
+                zorder=30,
+                annotation_clip=False
+            )
+
+            annot.set_visible(False)
+
+            def on_motion(event):
+
+                if event.inaxes not in (ax, ax_rh) or event.xdata is None:
+                    if annot.get_visible():
+                        annot.set_visible(False)
+                        canvas.draw_idle()
+                    return
+
+                index = int(round(event.xdata))
+
+                if index < 0 or index >= len(rows):
+                    if annot.get_visible():
+                        annot.set_visible(False)
+                        canvas.draw_idle()
+                    return
+
+                lines = ["Hora %s" % x_labels[index]]
+
+                for label, values, unit, _color in hover_series:
+                    lines.append("%s: %.1f %s" % (label, values[index], unit))
+
+                for label, values in hover_minutes.items():
+                    lines.append("%s: %d min" % (label, int(round(values[index]))))
+
+                grams = cond_g[index]
+
+                if grams > 0.0:
+                    share = 100.0 * grams / cond_total if cond_total > 0.0 else 0.0
+                    lines.append("Condensado: %.1f g (%.0f %% del total)" % (grams, share))
+                else:
+                    lines.append("Condensado: 0 g")
+
+                annot.set_text("\n".join(lines))
+                annot.xy = (index, event.ydata)
+
+                if not annot.get_visible():
+                    annot.set_visible(True)
+
+                canvas.draw_idle()
 
             # Crear el lienzo Tkinter.
             canvas = FigureCanvasTkAgg(
@@ -4508,6 +4888,11 @@ class App:
             fig.canvas.mpl_connect(
                 "pick_event",
                 on_legend_pick
+            )
+
+            fig.canvas.mpl_connect(
+                "motion_notify_event",
+                on_motion
             )
 
             canvas.draw()
@@ -4621,12 +5006,45 @@ class App:
             )
             return
 
+        sim = self.last_simulation
+        selected = sim.get("selected_room")
+        rooms = sim.get("rooms") or {}
+
+        if selected and rooms:
+            # Vista de una estancia: se exporta esa estancia.
+            export_rows = []
+            for row in sim.get("results", []):
+                item = {"estancia": str(selected)}
+                item.update(row)
+                export_rows.append(item)
+            initial_name = "resultados_%s.csv" % self._safe_filename(selected)
+
+        elif rooms:
+            # Vista de toda la vivienda: una fila por estancia y hora, con la
+            # estancia identificada. Antes se exportaba solo la vista agregada
+            # y era imposible saber a qué estancia pertenecía cada fila.
+            export_rows = []
+            for room_name in sim.get("room_order") or list(rooms.keys()):
+                for row in rooms.get(room_name, []):
+                    item = {"estancia": str(room_name)}
+                    item.update(row)
+                    export_rows.append(item)
+            initial_name = "resultados_vivienda_todas_las_estancias.csv"
+
+        else:
+            export_rows = []
+            for row in sim.get("results", []):
+                item = {"estancia": "VIVIENDA"}
+                item.update(row)
+                export_rows.append(item)
+            initial_name = "resultados_vivienda.csv"
+
         path = filedialog.asksaveasfilename(
             defaultextension=".csv",
             filetypes=[
                 ("CSV", "*.csv")
             ],
-            initialfile="resultados_vivienda.csv"
+            initialfile=initial_name
         )
 
         if not path:
@@ -4635,12 +5053,17 @@ class App:
         try:
             import csv
 
-            rows = self.last_simulation.get("results", [])
-
-            if not rows:
+            if not export_rows:
                 raise ValueError(
                     "No hay resultados que exportar."
                 )
+
+            fieldnames = ["estancia"]
+
+            for row in export_rows:
+                for key in row.keys():
+                    if key not in fieldnames:
+                        fieldnames.append(key)
 
             with open(
                 path,
@@ -4651,12 +5074,13 @@ class App:
 
                 writer = csv.DictWriter(
                     f,
-                    fieldnames=list(rows[0].keys()),
-                    delimiter=";"
+                    fieldnames=fieldnames,
+                    delimiter=";",
+                    extrasaction="ignore"
                 )
 
                 writer.writeheader()
-                writer.writerows(rows)
+                writer.writerows(export_rows)
 
             messagebox.showinfo(
                 "Exportar",
@@ -4668,6 +5092,14 @@ class App:
                 "Exportación",
                 str(exc)
             )
+
+    @staticmethod
+    def _safe_filename(name):
+        """Nombre de fichero seguro a partir del nombre de la estancia."""
+        text = str(name).strip() or "estancia"
+        for char in '\\/:*?"<>| ':
+            text = text.replace(char, "_")
+        return text
 
     def _calibrate_from_csv(self):
         path = filedialog.askopenfilename(
