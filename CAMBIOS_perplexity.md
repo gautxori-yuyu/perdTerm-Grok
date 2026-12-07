@@ -64,13 +64,60 @@ no toca ninguna otra rama.
 - Registro en `~/.simulador_2n/simulador.log`, cierre protegido de `mainloop` y
   ventana inicial de 1100x780 con mínimo 760x620.
 
+## Compatibilidad con Python 3.8 y corrección de errores
+
+- El código funciona en Python 3.8 (y por tanto en Windows 7 con ese
+  intérprete): `requires-python = ">=3.8"` y `target-version = "py38"` en
+  `pyproject.toml`, con el extra `zoneinfo` para instalar `backports.zoneinfo`
+  en versiones anteriores a 3.9.
+- `parse_iso_datetime` sustituye a `datetime.fromisoformat` en las marcas
+  horarias: admite el sufijo `Z`, fracciones de segundo de más de seis dígitos
+  y no depende de la versión. `ZoneInfo` se importa con reserva a
+  `backports.zoneinfo` y su ausencia genera un aviso, no una excepción.
+- El fallo `'NoneType' object has no attribute 'get'` al presentar resultados
+  queda corregido: `_finish_simulation` guarda siempre el resultado completo en
+  `full_simulation`, `_show_results` y `_plot` toleran un resultado vacío y el
+  botón de cálculo vuelve a su estado normal tanto si el cálculo falla como si
+  falla la presentación.
+- El hilo de cálculo ya no llama a `after()`: deposita el resultado en una cola
+  que el hilo principal consulta cada 100 ms. Programar `after()` desde el hilo
+  de trabajo provocaba `main thread is not in main loop` en algunas plataformas.
+- Los campos enteros del formulario (personas) aceptan valores como `2.0` y se
+  muestran sin decimales.
+
+## Interfaz: estancias, tablas y pantallas estrechas
+
+- La pestaña de estancias agrupa los parámetros por conceptos afines:
+  identificación y geometría, cerramientos opacos, ventanas y renovaciones de
+  aire, masa térmica y acabados, ocupación y ganancias, calefacción,
+  deshumidificación, muros por fachada y ventanas por orientación.
+- La colocación es responsiva: una columna en Android y en ventanas estrechas,
+  dos columnas a partir de 900 px de ancho. Los grupos con tablas (muros y
+  ventanas) ocupan siempre el ancho completo.
+- Las etiquetas largas se han acortado y los matices (valores vacíos que usan el
+  global, solera en terreno) se explican con globos descriptivos.
+- La U equivalente de muros se sincroniza con la media ponderada de los paños y,
+  si se edita a mano, se reparte entre ellos conservando las superficies
+  (`set_wall_u_equivalent`).
+- Conexiones y perfil exterior: columnas más estrechas, desplazamiento
+  horizontal en conexiones y edición directa de celdas con doble clic, Return
+  para confirmar y Escape para cancelar. La tabla valida estancias existentes y
+  distintas, tipo de conexión, factores 0-1, caudal no negativo y rangos
+  físicos del perfil exterior. Los paneles inferiores se mantienen para añadir
+  filas y como alternativa accesible en pantalla táctil.
+- El modo de ventilación de ventana (`single_sided` o `cross`) se carga y se
+  guarda con la estancia.
+
 ## Pruebas y herramientas
 
 - `tests/test_engine.py` con 27 pruebas: convención 0-23, migración 24 -> 23,
   normalización, combustible, perfil multidiario, edición de filas
   meteorológicas, validaciones y no mutación de la configuración.
 - `pyproject.toml` con configuración de pytest y ruff.
-- `ruff check engine_9.py app_tk_9.py tests` sin avisos y `pyflakes` limpio.
+- `ruff check .` sin avisos (las revisiones antiguas quedan excluidas) y
+  `pyflakes` limpio.
+- Comprobado en Python 3.14 y en Python 3.8.20: 27 pruebas correctas en ambos,
+  simulación de 24 h en 0,4 s y análisis sintáctico con `feature_version=(3, 8)`.
 
 ## Pendiente, deliberadamente fuera de esta rama
 

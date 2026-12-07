@@ -26,6 +26,7 @@ import logging
 import math
 import linecache
 import os
+import re
 import sys
 from datetime import date, datetime, time, timedelta, timezone
 from urllib.parse import urlencode
@@ -33,8 +34,11 @@ from urllib.request import Request, urlopen
 
 try:  # Python 3.9 o posterior.
     from zoneinfo import ZoneInfo
-except ImportError:  # pragma: no cover - Python 3.8 sin tzdata
-    ZoneInfo = None
+except ImportError:  # pragma: no cover - Python 3.8 con backports.zoneinfo
+    try:
+        from backports.zoneinfo import ZoneInfo
+    except ImportError:
+        ZoneInfo = None
 
 LOGGER = logging.getLogger("perdterm")
 
@@ -42,6 +46,32 @@ CONFIG_FILE = "vivienda_config.json"
 
 # Version del esquema de configuracion. Ver migrate_config().
 CONFIG_VERSION = 2
+
+
+def parse_iso_datetime(value):
+    """
+    Convierte una marca temporal ISO 8601 en datetime.
+
+    datetime.fromisoformat de Python 3.8 no admite el sufijo Z ni fracciones
+    de más de seis dígitos, que sí aparecen en perfiles descargados y en CSV
+    exportados por otras herramientas. Se normaliza aquí una sola vez para
+    que el programa funcione igual en Python 3.8 y en versiones posteriores.
+    """
+
+    text = str(value).strip()
+
+    if not text:
+        raise ValueError("Marca temporal vacía.")
+
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+
+    match = re.match(r"^(.*?\.\d{6})\d+(.*)$", text)
+
+    if match:
+        text = match.group(1) + match.group(2)
+
+    return datetime.fromisoformat(text)
 
 DEFAULT_WEATHER = [
     # Hora, temperatura exterior (°C), humedad relativa exterior (%), radiación (W/m²), velocidad viento, dirección viento
@@ -1226,9 +1256,7 @@ def fetch_open_meteo_weather(config, forecast_hours=24):
         timestamp = str(times[i])
 
         try:
-            dt = datetime.fromisoformat(
-                timestamp
-            )
+            dt = parse_iso_datetime(timestamp)
         except ValueError:
             raise RuntimeError(
                 "Fecha meteorológica no válida: %s"
@@ -1308,22 +1336,30 @@ def last_sunday_of_month(year, month):
         - timedelta(days=(last_date.weekday() + 1) % 7)
     )
 
-def resolve_timezone(name):
-    """Devuelve un tzinfo de la base IANA, o None si no puede resolverse."""
-    name = str(name or "").strip()
-
-    if not name or ZoneInfo is None:
-        return None
+@functools.lru_cache(maxsize=32)
+def _zoneinfo_cached(name):
+    """Resuelve una zona IANA una sola vez (ZoneInfo es costoso de crear)."""
 
     try:
         return ZoneInfo(name)
     except Exception as exc:  # ZoneInfoNotFoundError o tzdata ausente
         LOGGER.warning(
-            "Zona horaria desconocida %r (%s); se aplica la regla española.",
+            "Zona horaria desconocida %r (%s); se aplica el desfase solar.",
             name,
             exc,
         )
         return None
+
+
+def resolve_timezone(name):
+    """Devuelve un tzinfo de la base IANA, o None si no puede resolverse."""
+
+    name = str(name or "").strip()
+
+    if not name or ZoneInfo is None:
+        return None
+
+    return _zoneinfo_cached(name)
 
 
 def solar_timezone(day, config):
@@ -1411,7 +1447,7 @@ def _spa_position(when_iso, latitude, longitude, altitude):
     pd, get_solarposition = backend
 
     position = get_solarposition(
-        pd.DatetimeIndex([datetime.fromisoformat(when_iso)]),
+        pd.DatetimeIndex([parse_iso_datetime(when_iso)]),
         latitude=latitude,
         longitude=longitude,
         altitude=altitude,
@@ -1455,9 +1491,7 @@ def solar_position(hour, config, day_offset=0,
     if timestamp:
 
         try:
-            solar_dt = datetime.fromisoformat(
-                str(timestamp)
-            )
+            solar_dt = parse_iso_datetime(timestamp)
 
         except ValueError:
             raise ValueError(
@@ -1604,7 +1638,7 @@ def _solar_position_cached(when_iso, latitude, longitude, altitude):
 def _noaa_position(when_iso, latitude, longitude):
     """Aproximación NOAA, sin dependencias externas."""
 
-    solar_dt = datetime.fromisoformat(when_iso)
+    solar_dt = parse_iso_datetime(when_iso)
 
     day_of_year = solar_dt.timetuple().tm_yday
 
@@ -1802,7 +1836,7 @@ def solar_irradiance_on_vertical_facade(
         # Descomposición empírica de Erbs a partir de GHI.
 
         if timestamp:
-            dt = datetime.fromisoformat(str(timestamp))
+            dt = parse_iso_datetime(timestamp)
             day_number = dt.timetuple().tm_yday
         else:
             base_date = date.fromisoformat(
@@ -1945,7 +1979,7 @@ def solar_irradiance_on_tilted_plane(ghi, hour, tilt_deg, azimuth_deg, config,
 
     if dni is None or dhi is None:
         if timestamp:
-            day_number = datetime.fromisoformat(str(timestamp)).timetuple().tm_yday
+            day_number = parse_iso_datetime(timestamp).timetuple().tm_yday
         else:
             base_date = date.fromisoformat(str(config.get("solar_date", date.today().isoformat()))[:10])
             day_number = (base_date + timedelta(days=int(day_offset))).timetuple().tm_yday
@@ -2264,7 +2298,7 @@ def weather_timeline_entry(weather_rows, weather_times, hour):
 
     if times and len(times) == count:
         try:
-            first_dt = datetime.fromisoformat(str(times[0]))
+            first_dt = parse_iso_datetime(times[0])
         except ValueError:
             first_dt = None
         if first_dt is not None:
@@ -4737,11 +4771,22 @@ def validate_config(config, hours=None):
             )
 
     tz_name = config.get("timezone_name")
-    if tz_name not in (None, "") and resolve_timezone(tz_name) is None:
-        raise ValueError(
-            "Zona horaria no válida: %s. Use un identificador IANA, "
-            "por ejemplo Europe/Madrid." % tz_name
-        )
+
+    if tz_name not in (None, ""):
+        if ZoneInfo is None:
+            # Python 3.8 sin zoneinfo ni backports: la zona IANA no puede
+            # resolverse, pero el programa sigue siendo utilizable con el
+            # desfase solar. Se avisa y no se rechaza la configuración.
+            LOGGER.warning(
+                "Sin soporte de zona horaria IANA en este Python; "
+                "se ignora timezone_name=%r y se aplica el desfase solar.",
+                tz_name,
+            )
+        elif resolve_timezone(tz_name) is None:
+            raise ValueError(
+                "Zona horaria no válida: %s. Use un identificador IANA, "
+                "por ejemplo Europe/Madrid." % tz_name
+            )
 
     if not 0.0 <= float(config.get("surface_latent_mass_fraction", 0.65)) <= 1.0:
         raise ValueError("surface_latent_mass_fraction debe estar entre 0 y 1.")

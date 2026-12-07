@@ -1,13 +1,14 @@
 [project]
 name = "perdterm-simulador"
-version = "9.1.0"
+version = "9.2.0"
 description = "Simulador higrotérmico 2N para viviendas (motor engine_9 y consola Tk app_tk_9)"
-requires-python = ">=3.9"
+requires-python = ">=3.8"
 dependencies = []
 
 [project.optional-dependencies]
 solar = ["pvlib>=0.10"]
 dev = ["pytest>=7", "ruff>=0.5"]
+zoneinfo = ["backports.zoneinfo>=0.2; python_version < '3.9'"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -15,7 +16,17 @@ addopts = "-q"
 
 [tool.ruff]
 line-length = 88
-target-version = "py39"
+target-version = "py38"
+# Las revisiones anteriores se conservan en el repositorio como referencia,
+# pero no forman parte del código mantenido.
+extend-exclude = [
+    "app_tk.py",
+    "app_tk_7.py",
+    "app_tk_8.py",
+    "engine_7.py",
+    "engine_8.py",
+    "perdidasTermicas2_modGrok-Google61.py",
+]
 
 [tool.ruff.lint]
 # Se limita a errores reales: el código heredado usa formato con % y lambdas
