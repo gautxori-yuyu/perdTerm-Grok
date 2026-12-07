@@ -46,108 +46,468 @@ APP_TITLE = "Simulador higrotérmico simplificado"
 LOGGER = logging.getLogger("simulador_2n")
 
 PARAMETER_TIPS = {
+    # ------------------------------------------------------------------
+    # Condiciones psicrométricas y consignas
+    # ------------------------------------------------------------------
     "pressure_pa":
         "Presión absoluta del aire en Pa. Determina las relaciones "
-        "psicrométricas entre temperatura, humedad y presión de vapor.",
+        "psicrométricas entre temperatura, humedad y presión de vapor: a la "
+        "misma humedad relativa, una presión menor implica más vapor por kg "
+        "de aire. 101325 Pa es la presión al nivel del mar; a 600 m de "
+        "altitud ronda 94000 Pa. Solo es necesario cambiarla si la vivienda "
+        "está a una altitud apreciable.",
 
     "initial_temperature":
-        "Temperatura seca inicial de la estancia al comenzar la simulación.",
+        "Temperatura seca del aire de cada estancia al comenzar la "
+        "simulación. Se usa como estado inicial de todos los nodos: si no se "
+        "indica otra cosa, la masa constructiva arranca a esta misma "
+        "temperatura.",
 
     "initial_rh":
-        "Humedad relativa inicial. Junto con la temperatura inicial "
-        "determina la humedad específica inicial.",
+        "Humedad relativa inicial del aire. Junto con la temperatura inicial "
+        "define la humedad específica de partida (gramos de vapor por kg de "
+        "aire seco), que es la magnitud que el modelo conserva.",
 
     "target_temperature":
-        "Temperatura de consigna. Activa o limita el funcionamiento "
-        "de la calefacción.",
+        "Temperatura de consigna de la estancia. La calefacción se enciende "
+        "cuando el aire está por debajo y se apaga al alcanzarla; no modula. "
+        "También es la temperatura de referencia para convertir la consigna "
+        "de humedad relativa en humedad específica.",
 
     "target_rh":
-        "Humedad relativa de consigna a la temperatura objetivo. "
-        "Se transforma en una humedad específica de referencia que no cambia "
-        "durante la simulación: si la estancia está más fría que su consigna, "
-        "su HR real será mayor que este valor.",
+        "Humedad relativa de consigna MEDIDA A LA TEMPERATURA OBJETIVO, no a "
+        "la temperatura real. Se convierte una sola vez en humedad específica "
+        "(60 % a 20 °C son 8,7 g/kg). Si la estancia está más fría que su "
+        "consigna, su humedad relativa real será mayor aunque su humedad "
+        "absoluta sea correcta: eso es física, no un fallo del control. La "
+        "razón de definirla así es que la humedad absoluta es lo que se "
+        "conserva al calentar y lo que determina el confort y el riesgo de "
+        "moho; una consigna de HR a la temperatura real pediría "
+        "deshumidificación permanente en una estancia fría aunque su aire "
+        "estuviera seco.",
 
     "max_rh_actual":
-        "Techo de humedad relativa medido a la temperatura real de la "
-        "estancia. Evita que el aire, siendo correcto en humedad absoluta, "
-        "alcance valores de moho cuando la estancia no llega a su temperatura "
-        "de consigna. 0 desactiva el techo.",
+        "Techo de humedad relativa medido a la temperatura REAL. Actúa como "
+        "protección: si la estancia está tan fría que, aun teniendo una "
+        "humedad absoluta correcta, su HR real supera este valor, el "
+        "deshumidificador se enciende y la ventilación puede ayudar. Evita "
+        "que una estancia sin calefacción se quede al 80-100 % sin que el "
+        "modelo haga nada. 0 desactiva el techo y deja actuar solo la "
+        "consigna en humedad absoluta.",
 
-    "thermal_mass_j_m2k":
-        "Inercia térmica de la estancia. Capacidad térmica efectiva "
-        "de la masa constructiva acoplada al aire por m² de suelo. "
-        "Cuanto mayor es, más energía se necesita para cambiar la temperatura.",
+    # ------------------------------------------------------------------
+    # Ocupación y ganancias
+    # ------------------------------------------------------------------
+    "occupancy_start":
+        "Primera hora ocupada, de 0 a 23. La hora final es inclusiva: 8-23 "
+        "son 16 horas, de las 8:00 a las 23:59. Si el inicio es mayor que el "
+        "fin, el horario cruza la medianoche (22-7).",
 
-    "internal_gain_w":
-        "Aporte térmico medio de equipos y aparatos. Potencia térmica "
-        "sensible que aportan aparatos, iluminación y otras fuentes "
-        "internas no modelizadas individualmente.",
+    "occupancy_end":
+        "Última hora ocupada, de 0 a 23. En esta convención no existe la "
+        "hora 24: el día completo es 0-23. Inicio y fin iguales ocupan una "
+        "sola hora.",
 
     "moisture_per_person_g_h":
-        "Generación de vapor de agua por persona y hora, expresada en g/h.",
+        "Vapor de agua generado por persona y hora. Una persona sentada "
+        "produce 40-60 g/h; con actividad doméstica ligera, 80-120 g/h. Es "
+        "la fuente de humedad interior más importante en una vivienda "
+        "ocupada.",
 
     "sensible_gain_per_person_w":
-        "Potencia térmica sensible aportada por cada persona presente.",
+        "Calor sensible aportado por cada persona presente (W). Una persona "
+        "sentada aporta unos 70-80 W; de pie o moviéndose, 100-150 W.",
 
+    "internal_gain_w":
+        "Aporte térmico medio de aparatos, iluminación y otras fuentes "
+        "internas que no se modelizan una a una (W). Es un valor medio "
+        "constante mientras la estancia está en uso; no incluye la "
+        "calefacción ni el deshumidificador, que se calculan aparte.",
+
+    # ------------------------------------------------------------------
+    # Ventilación
+    # ------------------------------------------------------------------
     "air_changes_h":
-        "Renovaciones de aire por hora permanentes de la estancia. "
-        "Representa infiltración o ventilación base, no la apertura "
-        "controlada de ventanas.",
+        "Renovaciones de aire por hora de la ventilación base (infiltración "
+        "y ventilación permanente). No es la apertura de ventanas. El motor "
+        "la modula con el viento y la diferencia de temperatura mediante una "
+        "correlación tipo Sherman-Grimsrud, con un factor entre 0,35 y 2,5. "
+        "En una vivienda sin ventilación mecánica, 0,3-0,5 1/h es lo "
+        "habitual.",
 
     "ventilation_max_ach":
-        "Límite máximo de renovaciones totales por hora, incluyendo "
-        "la ventilación base. El caudal adicional también está limitado "
-        "por la apertura de las ventanas.",
+        "Techo de renovaciones totales por hora, incluida la base. Limita "
+        "cuánto puede abrir la ventilación automática y también el caudal de "
+        "las ventanas abiertas. Evita que el control de humedad ventile de "
+        "forma desproporcionada.",
 
+    "ventilation_control":
+        "Activa la ventilación automática por humedad. Solo ventila si el "
+        "aire exterior tiene menos humedad específica que la consigna; si "
+        "fuera está más húmedo, ventilar empeoraría la situación y el motor "
+        "no lo hace. El caudal se limita con ventilation_max_ach.",
+
+    # ------------------------------------------------------------------
+    # Equipos
+    # ------------------------------------------------------------------
     "dehumidifier_l_day":
-        "Capacidad nominal de extracción de agua del deshumidificador, "
-        "expresada en litros por día. La capacidad efectiva depende "
-        "de la temperatura y la humedad del aire.",
+        "Capacidad nominal de extracción de agua en litros por día, medida "
+        "en condiciones de catálogo (unos 27-30 °C y 80 % HR). La capacidad "
+        "real se reduce con la temperatura y la humedad: a 14 °C y 60 % un "
+        "equipo de 12 L/día extrae del orden de 0,1 kg/h, y por debajo de "
+        "5 °C o con HR inferior al 35 % el modelo lo considera nulo.",
 
     "dehumidifier_power_kw":
-        "Potencia eléctrica nominal del deshumidificador en kW.",
+        "Potencia eléctrica nominal del deshumidificador (kW). Se usa para "
+        "el consumo y, junto con el factor de aportación térmica, para el "
+        "calor que cede al aire.",
 
     "dehumidifier_heat_factor":
-        "Factor aplicado a la aportación térmica asociada al consumo "
-        "eléctrico del deshumidificador. El calor latente recuperado "
-        "por la condensación se contabiliza separadamente.",
+        "Fracción de la potencia eléctrica del deshumidificador que se cede "
+        "al aire como calor sensible. Un equipo que trabaja dentro de la "
+        "estancia convierte toda su electricidad en calor (1,0), además del "
+        "calor latente de la condensación, que se contabiliza aparte. Un "
+        "valor menor representa un equipo con el compresor o el depósito "
+        "fuera del recinto.",
 
     "heater_kw":
-        "Potencia térmica suministrada cuando la calefacción está "
-        "encendida. No es una potencia modulada por el simulador.",
+        "Potencia térmica útil de la calefacción cuando está encendida (kW). "
+        "El motor no la modula: en cada subpaso aporta esta potencia o "
+        "ninguna, y acumula los minutos de funcionamiento. En la pestaña de "
+        "estancias es la potencia de esa estancia; en Configuración general "
+        "es el valor de referencia para estancias que no la indican.",
 
-    "solar_factor":
-        "Factor solar g del acristalamiento. Representa la fracción "
-        "de radiación solar que acaba entrando en el recinto.",
+    "heating_type":
+        "Tipo de calefacción: butano, eléctrica o bomba de calor. Decide el "
+        "consumo de combustible, el vapor aportado y las pérdidas. El butano "
+        "sin evacuación exterior añade vapor y CO2 al aire de la estancia; "
+        "con chimenea, no.",
 
-    "solar_glazing_area_factor":
-        "Coeficiente para transformar la superficie total del hueco "
-        "en una superficie acristalada efectiva. Un valor 0,90 "
-        "supone un 10 % de superficie ocupada por marco.",
+    "heat_pump_cop":
+        "Coeficiente de rendimiento de la bomba de calor: calor entregado por "
+        "cada kWh eléctrico consumido. 3,0 significa que por cada kWh de "
+        "electricidad se aportan 3 kWh de calor. El consumo se calcula como "
+        "potencia útil dividida por el COP.",
 
-    "solar_shading_factor":
-        "Factor de reducción solar por persianas, cortinas, aleros, "
-        "vegetación u obstáculos. 1 significa sin reducción; "
-        "0,5 significa que solo se considera el 50 % de la ganancia.",
+    "combustion_moisture_g_kwh":
+        "Gramos de vapor de agua que añade al aire cada kWh de combustible "
+        "quemado sin evacuar. Depende del combustible: el butano ronda 120 "
+        "g/kWh y el gas natural 160 g/kWh. Solo se aplica al butano sin "
+        "chimenea; con evacuación exterior el vapor sale fuera.",
 
-    "solar_ground_reflectance":
-        "Reflectancia solar del terreno. 0,20 representa un suelo "
-        "de reflectancia moderada.",
+    # ------------------------------------------------------------------
+    # Envolvente
+    # ------------------------------------------------------------------
+    "exterior_absorptance":
+        "Absortancia solar de la cara exterior de muros y cubierta. Decide "
+        "cuánto sube la temperatura sol-aire con la radiación: 0,3 en "
+        "superficies claras, 0,55 en tonos medios, 0,85-0,9 en pizarra o "
+        "pintura oscura. No afecta a las ventanas.",
+
+    "ground_temperature":
+        "Temperatura del terreno a la que transfiere una solera. El terreno "
+        "no sigue la temperatura del aire: a poca profundidad se aproxima a "
+        "la media anual del lugar, amortiguada y desfasada. En clima "
+        "templado, 12-15 °C. Solo se usa cuando la estancia tiene marcada la "
+        "casilla de suelo en contacto con el terreno.",
+
+    "adjacent_air_enabled":
+        "Decide qué hay al otro lado de un forjado horizontal que no da al "
+        "exterior: el suelo de una estancia sin contacto con el terreno y el "
+        "techo de una estancia sin cubierta propia (roof_area = 0). "
+        "Desactivado, ese espacio se asimila al aire exterior, que es la "
+        "hipótesis conservadora en invierno. Activado, se trata como un aire "
+        "a temperatura fija, útil para un edificio de varias plantas (el piso "
+        "anexo suele estar más caliente que la calle) o para una buhardilla.",
+
+    "adjacent_air_temperature":
+        "Temperatura del aire anexo cuando adjacent_air_enabled está "
+        "activado (°C). Es una condición de contorno isoterma: no varía con "
+        "el clima ni se realimenta con la estancia. Para el piso inferior de "
+        "un edificio, un valor entre 15 y 19 °C es razonable; para una "
+        "buhardilla, entre 10 y 15 °C.",
+
+    "hygroscopic_buffer_factor":
+        "Amortiguamiento higroscópico: multiplica la masa de aire seco para "
+        "definir la capacidad efectiva de vapor de la estancia. Los "
+        "materiales porosos (yeso, madera, textiles, papel) adsorben y ceden "
+        "vapor, de modo que una misma ganancia de humedad produce menos salto "
+        "de humedad específica que en aire desnudo. Con 1,0 el recinto se "
+        "comporta como aire puro; 1,2-1,5 en superficies alicatadas o "
+        "impermeables; 2,0-2,5 en yeso pintado con mobiliario; 3,0-3,5 con "
+        "abundante madera, textiles o revoco de arcilla. El factor no cambia "
+        "la humedad generada: cambia cuánto se nota en el aire y cuánto "
+        "tarda en desaparecer.",
+
+    "internal_coupling_w_m2k":
+        "Acoplamiento aire-masa: coeficiente convectivo-radiativo entre el "
+        "aire y la masa constructiva (W/m²K), aplicado sobre un área interna "
+        "efectiva de 3,5 veces la superficie en planta (suelo, techo y "
+        "tabiques). Valores típicos 7-9 W/m²K: suma de convección natural "
+        "(2-4) y radiación de onda larga (5-6). Cuanto mayor es, más rápido "
+        "sigue la masa a la temperatura del aire y más se amortigua el pico; "
+        "cuanto menor, más lenta es la respuesta y más se separa la "
+        "temperatura de la masa de la del aire.",
+
+    "solar_mass_fraction":
+        "Fracción de la ganancia solar que entra por las ventanas y se "
+        "absorbe directamente en la masa (suelo y muros) en lugar de calentar "
+        "el aire. El sol que entra por un hueco incide primero en superficies "
+        "pesadas; parte se acumula y se libera después. Valores típicos "
+        "0,5-0,7. Un valor alto suaviza el pico de temperatura del aire y "
+        "retrasa la liberación; uno bajo hace que el sol eleve el aire de "
+        "inmediato. La suma con la fracción que va al aire siempre es 1.",
 
     "surface_latent_mass_fraction":
-        "Fracción del calor liberado por condensación superficial que se asigna "
-        "al nodo de masa constructiva; el resto se asigna al aire.",
+        "Fracción del calor latente liberado por la condensación superficial "
+        "que se asigna al nodo de masa; el resto se asigna al aire. La "
+        "condensación calienta la superficie donde ocurre, que suele ser un "
+        "vidrio o un rincón frío en contacto con la masa. 0,65 es un reparto "
+        "razonable entre ambos.",
+
+    # ------------------------------------------------------------------
+    # Sol
+    # ------------------------------------------------------------------
+    "solar_enabled":
+        "Activa o desactiva por completo las ganancias solares. Al "
+        "desactivarlas se mantiene el resto del modelo, lo que permite "
+        "comparar un escenario con y sin sol.",
+
+    "solar_factor":
+        "Factor solar g del acristalamiento: fracción de la radiación "
+        "incidente que atraviesa el hueco. Vidrio simple 0,85; doble "
+        "convencional 0,75; doble bajo emisivo 0,5-0,6; triple 0,4. No "
+        "incluye persianas ni cortinas, que van en el factor de sombra.",
+
+    "solar_glazing_area_factor":
+        "Fracción de la superficie del hueco que es vidrio. 0,90 supone un "
+        "10 % ocupado por marco. Se aplica al área de ventanas para obtener "
+        "la superficie acristalada efectiva.",
+
+    "solar_shading_factor":
+        "Reducción de la ganancia solar por persianas, cortinas, aleros, "
+        "vegetación u obstáculos. 1 no reduce nada; 0,5 deja pasar la mitad. "
+        "Es un factor global de la estancia, no por orientación.",
+
+    "solar_ground_reflectance":
+        "Reflectancia solar del terreno (albedo). 0,20 para hierba, asfalto "
+        "o suelo urbano; 0,6-0,8 con nieve. Afecta a la radiación difusa que "
+        "llega a las fachadas.",
 
     "latitude_deg":
-        "Latitud geográfica decimal. Positiva al norte del ecuador.",
+        "Latitud geográfica decimal, positiva al norte del ecuador. Se usa "
+        "para calcular la posición del sol y la irradiancia sobre cada "
+        "fachada.",
 
     "longitude_deg":
-        "Longitud geográfica decimal. Positiva al este de Greenwich "
-        "y negativa al oeste.",
+        "Longitud geográfica decimal, positiva al este de Greenwich y "
+        "negativa al oeste. En España es negativa (Vigo, -8,7).",
 
     "altitude_m":
-        "Altitud de la vivienda sobre el nivel del mar, en metros. "
-        "Puede dejarse vacía para utilizar la elevación del modelo meteorológico."
+        "Altitud de la vivienda sobre el nivel del mar, en metros. Puede "
+        "dejarse vacía para usar la elevación del modelo meteorológico. "
+        "Influye en la presión atmosférica y en la irradiancia.",
+
+    "solar_date":
+        "Fecha de referencia (AAAA-MM-DD) para perfiles meteorológicos "
+        "antiguos que solo traen horas y no una marca temporal completa. Con "
+        "perfiles descargados no es necesario.",
+
+    "solar_hour_reference":
+        "Indica a qué instante del intervalo horario corresponde la marca del "
+        "perfil exterior: interval_end (final de la hora, habitual en las "
+        "series horarias), interval_start (inicio) o instant (instante "
+        "central). Solo desplaza 30 minutos la posición del sol, pero evita "
+        "que la radiación vaya desfasada media hora.",
+
+    # ------------------------------------------------------------------
+    # Geometría y cerramientos de la estancia
+    # ------------------------------------------------------------------
+    "height":
+        "Altura libre de la estancia (m). Con la superficie en planta define "
+        "el volumen de aire y, por tanto, su capacidad térmica y de vapor. "
+        "No se modela estratificación vertical: el aire es un nodo único.",
+
+    "floor_area":
+        "Superficie en planta de la estancia (m²). Es la referencia de casi "
+        "todo: volumen, masa térmica, área interna de acoplamiento y, si no "
+        "se indican otras, superficie de suelo y de techo.",
+
+    "wall_u":
+        "Transmitancia térmica equivalente de los muros exteriores "
+        "(W/m²K). Si la estancia tiene paños por orientación, cada paño puede "
+        "tener su propia U; este valor es el de referencia y el que se usa "
+        "cuando no hay paños definidos. Incluye puentes térmicos si se "
+        "quieren contabilizar.",
+
+    "wall_orientation":
+        "Orientación media del muro para el cálculo solar cuando no hay paños "
+        "definidos: N, NE, E, SE, S, SO, O, NO o AVERAGE. Con paños "
+        "individuales, cada uno lleva su orientación.",
+
+    "roof_area":
+        "Superficie de cubierta en contacto con el exterior (m²). Si vale 0 "
+        "se interpreta que la estancia no tiene cubierta propia: su techo es "
+        "un forjado hacia un desván o hacia el piso de arriba, y la "
+        "superficie pasa a ser la superficie en planta. En ese caso la "
+        "temperatura del otro lado es la del aire anexo si está activado.",
+
+    "roof_u":
+        "Transmitancia de la cubierta o del forjado superior (W/m²K). Con "
+        "roof_area = 0 sigue siendo necesario si existe techo: indica que hay "
+        "un forjado y con qué U transfiere.",
+
+    "roof_tilt_deg":
+        "Inclinación de la cubierta respecto a la horizontal, en grados. 0 es "
+        "una cubierta plana; 30-45, una inclinada habitual. Solo afecta al "
+        "cálculo de la irradiancia solar sobre la cubierta.",
+
+    "roof_azimuth_deg":
+        "Azimut de la cubierta en grados desde el norte (0 = norte, 90 = "
+        "este, 180 = sur, 270 = oeste). Solo influye cuando la inclinación es "
+        "distinta de cero.",
+
+    "floor_exposed_area":
+        "Superficie del forjado que separa del espacio anexo o del exterior "
+        "(m²), cuando la estancia no está en contacto con el terreno. Si vale "
+        "0 se usa la superficie en planta completa. El destino de esa "
+        "transferencia lo decide la casilla de suelo en contacto con el "
+        "terreno y, si está desmarcada, la configuración de aire anexo.",
+
+    "floor_u":
+        "Transmitancia del forjado que separa del espacio anexo o del "
+        "exterior (W/m²K). Es también la U de referencia de la solera cuando "
+        "no se indica una específica.",
+
+    "floor_ground_u":
+        "Transmitancia de la solera en contacto con el terreno (W/m²K). "
+        "Puede ser distinta de la del forjado expuesto porque el terreno no "
+        "es aire y el flujo es multidimensional. Si se deja vacía se usa "
+        "floor_u.",
+
+    "floor_against_ground":
+        "Decide el destino de las pérdidas por el suelo. Marcada: la estancia "
+        "tiene solera y transfiere con el terreno a la temperatura del "
+        "terreno configurada. Desmarcada: no hay contacto con el terreno y el "
+        "forjado transfiere con el aire que haya al otro lado, que por "
+        "defecto es el aire exterior y, si se activa el aire anexo en "
+        "Configuración general, es ese aire a temperatura fija (piso inferior "
+        "de un edificio de varias plantas, sótano, buhardilla).",
+
+    "window_u":
+        "Transmitancia de las ventanas (W/m²K). 5,7 vidrio simple; 2,7 doble "
+        "convencional; 1,6 doble bajo emisivo; 0,9 triple. La ganancia solar "
+        "se contabiliza aparte con el factor solar y el área acristalada.",
+
+    "window_area":
+        "Superficie total de huecos acristalados (m²). Si existen grupos de "
+        "ventanas por orientación, la suma de sus áreas prevalece sobre este "
+        "valor.",
+
+    "window_open_ratio":
+        "Fracción de la ventana que se abre (0-1). Reduce tanto la superficie "
+        "de paso como la altura libre efectiva del hueco.",
+
+    "window_open_height":
+        "Altura libre del hueco abierto (m). Junto con la fracción de "
+        "apertura define la altura efectiva que usa el modelo de tiro "
+        "térmico. Una ventana de 1,2 m abierta al 50 % se trata como un hueco "
+        "de 0,6 m de alto.",
+
+    "window_discharge_coefficient":
+        "Coeficiente de descarga del hueco (0-1). 0,6 es un valor habitual "
+        "para una ventana practicable; 0,62 para una puerta. Cuanto mayor, "
+        "más caudal para la misma apertura.",
+
+    "window_ventilation_mode":
+        "Modo de ventilación natural. single_sided: un solo hueco, con la "
+        "fórmula de Phaff y De Gids que combina viento y tiro térmico. cross: "
+        "huecos en fachadas opuestas, con un caudal proporcional al viento y "
+        "a la superficie.",
+
+    "windows_open":
+        "Indica que las ventanas están abiertas durante toda la simulación. "
+        "Para abrirlas solo en ciertas horas, usa el perfil horario de la "
+        "estancia (columna Ventilación).",
+
+    "window_airflow_m3_h":
+        "Caudal fijo de ventilación por ventana (m³/h). Si se indica, "
+        "prevalece sobre el cálculo a partir de la apertura. Vacío: el caudal "
+        "se calcula con el modelo de hueco.",
+
+    "people":
+        "Número de personas habituales en la estancia. Aportan calor "
+        "sensible y vapor según los valores por persona de la configuración "
+        "general, y solo en las horas de ocupación.",
+
+    "heater_enabled":
+        "Indica que la estancia dispone de calefacción. Sin esta casilla, la "
+        "calefacción no actúa aunque haya consigna y potencia definidas. En "
+        "el perfil horario se puede limitar además a ciertas horas.",
+
+    "butane_flued":
+        "Butano con evacuación exterior (chimenea). Si está marcada, los "
+        "productos de combustión salen fuera: no añaden vapor ni CO2 al aire "
+        "de la estancia y las pérdidas por renovación asociadas son menores. "
+        "Sin evacuar, todo el vapor de la combustión queda dentro.",
+
+    "dehumidifier_enabled":
+        "Indica que la estancia dispone de deshumidificador. Sin esta casilla "
+        "no actúa, aunque haya consigna de humedad. El perfil horario permite "
+        "limitarlo a ciertas horas.",
+
+    "wall_area":
+        "Superficie total de muro exterior (m²). Se usa cuando no hay paños "
+        "por orientación; con paños, la suma de sus áreas es la que manda.",
+
+    # ------------------------------------------------------------------
+    # Conexiones entre estancias
+    # ------------------------------------------------------------------
+    "connection_type":
+        "Tipo de conexión. open: puerta abierta, con flotabilidad y mezcla "
+        "turbulenta. ajar: entornada, con apertura efectiva pequeña. "
+        "closed_gap: cerrada con rendija (1,5 % de apertura), deja pasar algo "
+        "de aire. closed: cerrada del todo, sin caudal de aire pero con "
+        "conducción de calor a través de la hoja. custom: caudal fijo en m³/h, "
+        "sin flotabilidad.",
+
+    "connection_width":
+        "Ancho de la puerta (m). Con el alto define la superficie de paso y, "
+        "en una puerta cerrada, la superficie por la que conduce la hoja. "
+        "0,82 m es una puerta interior habitual.",
+
+    "connection_height":
+        "Alto de la puerta (m). Una puerta estándar mide 2,03 m de hoja. "
+        "Influye en el caudal por flotabilidad (a más alto, más tiro) y en la "
+        "conducción de una puerta cerrada.",
+
+    "connection_discharge":
+        "Coeficiente de descarga de la puerta (0-1). 0,62 es habitual. "
+        "Reduce el caudal teórico por pérdidas en el hueco y en los bordes.",
+
+    "connection_door_u":
+        "Transmitancia de la hoja de puerta cerrada (W/m²K). Una puerta "
+        "maciza de 4 cm ronda 2,0; una ligera o hueca, 2,5-3,0. Solo actúa "
+        "con tipo closed y si no se ha indicado una transmitancia de tabique "
+        "partition_ua_w_k, que tiene prioridad.",
+
+    "connection_transfer":
+        "Fracción del caudal de ventilación de cualquiera de las dos "
+        "estancias que arrastra aire a través de la conexión (0-1). Con 0,5, "
+        "la mitad del caudal de ventana de una estancia se considera "
+        "transferido a la otra. No es un flujo neto: es mezcla inducida.",
+
+    "connection_opening":
+        "Apertura efectiva de la puerta (0-1): fracción del hueco que queda "
+        "libre. open usa 1,0; ajar, 0,12; closed_gap, 0,015; closed, 0. El "
+        "caudal por flotabilidad es proporcional a esta fracción, no al "
+        "estado abierto/cerrado.",
+
+    "connection_flow":
+        "Caudal fijo de la conexión (m³/h) para el tipo custom. Sustituye al "
+        "cálculo por flotabilidad; úsalo cuando conozcas el caudal por otra "
+        "vía (medición, fabricante de una rejilla, etc.).",
+
 }
 
 # ---------------------------------------------------------------------------
@@ -201,7 +561,7 @@ class ToolTip:
         self.popup.wm_overrideredirect(True)
         lbl = ttk.Label(
             self.popup, text=self.text, justify="left",
-            wraplength=320, padding=8, relief="solid"
+            wraplength=420, padding=8, relief="solid"
         )
         lbl.pack()
         self.popup.update_idletasks()
@@ -581,6 +941,9 @@ class App:
             self.cfg.get("thermal_mass_profile", "Personalizado")
         )
 
+        if hasattr(self, "_sync_adjacent_state"):
+            self._sync_adjacent_state()
+
         if hasattr(self, "hours_var") and self.cfg.get("simulation_hours"):
             self.hours_var.set(str(int(self.cfg["simulation_hours"])))
 
@@ -683,6 +1046,9 @@ class App:
 
         self.general_vars = {}
         self.general_bool_vars = {}
+        # Widget de cada clave, para poder activar o desactivar campos que
+        # dependen de otro (por ejemplo, la temperatura del aire anexo).
+        self.general_controls = {}
 
         self.general_thermal_profile_var = tk.StringVar()
 
@@ -714,7 +1080,10 @@ class App:
                 minsize=150
             )
 
-            for row, (key, label_text, kind) in enumerate(fields):
+            for row, field in enumerate(fields):
+
+                key, label_text, kind = field[0], field[1], field[2]
+                choices = field[3] if len(field) > 3 else None
 
                 label = ttk.Label(
                     group,
@@ -754,6 +1123,8 @@ class App:
                         variable=var
                     )
 
+                    self.general_controls[key] = control
+
                     control.grid(
                         row=row,
                         column=1,
@@ -777,7 +1148,7 @@ class App:
                             )
                         )
 
-                        values = (
+                        values = choices or (
                             "butane",
                             "electric",
                             "heat_pump"
@@ -807,6 +1178,7 @@ class App:
                         )
 
                     self.general_vars[key] = var
+                    self.general_controls[key] = control
 
                     control.grid(
                         row=row,
@@ -900,6 +1272,77 @@ class App:
         )
 
         # --------------------------------------------------------------
+        # AIRE ANEXO EN FORJADOS HORIZONTALES
+        # --------------------------------------------------------------
+
+        add_group(
+            "Forjados sin contacto con el exterior",
+            [
+                ("adjacent_air_enabled",
+                 "Usar un aire anexo a temperatura fija (no el exterior)",
+                 "bool"),
+                ("adjacent_air_temperature",
+                 "Temperatura del aire anexo (°C)", "float")
+            ]
+        )
+
+        adjacent_var = self.general_bool_vars["adjacent_air_enabled"]
+        adjacent_entry = self.general_controls["adjacent_air_temperature"]
+
+        def sync_adjacent_state(*_args):
+            state = "normal" if adjacent_var.get() else "disabled"
+            try:
+                adjacent_entry.configure(state=state)
+            except tk.TclError:
+                pass
+
+        adjacent_var.trace_add("write", sync_adjacent_state)
+        self._sync_adjacent_state = sync_adjacent_state
+
+        # Aplica el estado inicial: si el aire anexo está desactivado, el
+        # campo de temperatura aparece bloqueado para dejar claro que el
+        # modelo usa el aire exterior.
+        sync_adjacent_state()
+
+        # --------------------------------------------------------------
+        # EQUIPOS: VALORES DE REFERENCIA
+        # --------------------------------------------------------------
+
+        add_group(
+            "Equipos: valores de referencia",
+            [
+                ("heater_kw", "Potencia de calefacción (kW)", "float"),
+                ("heating_type", "Tipo de calefacción", "choice",
+                 ("butane", "electric", "heat_pump")),
+                ("heat_pump_cop", "COP de la bomba de calor (-)", "float"),
+                ("combustion_moisture_g_kwh",
+                 "Vapor de la combustión (g/kWh)", "float"),
+                ("dehumidifier_l_day",
+                 "Capacidad nominal del deshumidificador (L/día)", "float"),
+                ("dehumidifier_power_kw",
+                 "Potencia eléctrica del deshumidificador (kW)", "float"),
+                ("dehumidifier_heat_factor",
+                 "Fracción de esa potencia que se cede como calor (0-1)",
+                 "float")
+            ]
+        )
+
+        # --------------------------------------------------------------
+        # ENVOLVENTE
+        # --------------------------------------------------------------
+
+        add_group(
+            "Envolvente",
+            [
+                ("exterior_absorptance",
+                 "Absortancia solar exterior de muros y cubierta (0-1)",
+                 "float"),
+                ("ground_temperature",
+                 "Temperatura del terreno bajo la solera (°C)", "float")
+            ]
+        )
+
+        # --------------------------------------------------------------
         # NIVEL DE INERCIA TÉRMICA
         # --------------------------------------------------------------
         # Perfil de inercia térmica predeterminado (General)
@@ -941,7 +1384,11 @@ class App:
                 ("solar_factor", "Factor solar del acristalamiento g", "float"),
                 ("solar_glazing_area_factor", "Fracción acristalada del hueco", "float"),
                 ("solar_shading_factor", "Factor global de sombra", "float"),
-                ("solar_ground_reflectance", "Reflectancia del terreno", "float")
+                ("solar_ground_reflectance", "Reflectancia del terreno", "float"),
+                ("solar_hour_reference",
+                 "Instante del intervalo al que se refiere la hora del perfil",
+                 "choice",
+                 ("interval_end", "interval_start", "instant"))
             ]
         )
 
@@ -1337,7 +1784,8 @@ class App:
         self._add_room_check(
             group,
             "Suelo en contacto con el terreno",
-            self.room_floor_ground_var
+            self.room_floor_ground_var,
+            tooltip=PARAMETER_TIPS["floor_against_ground"]
         )
 
         # ------------------------- Ventanas y renovaciones ----------------
@@ -1364,13 +1812,15 @@ class App:
             group,
             "Modo de ventilación",
             self.room_vent_mode_var,
-            ("single_sided", "cross")
+            ("single_sided", "cross"),
+            tooltip=PARAMETER_TIPS["window_ventilation_mode"]
         )
         self.room_vent_mode_var.trace_add("write", self._invalidate_simulation)
 
         self.room_windows_open_var = tk.BooleanVar(value=False)
         self._add_room_check(
-            group, "Ventanas abiertas", self.room_windows_open_var
+            group, "Ventanas abiertas", self.room_windows_open_var,
+            tooltip=PARAMETER_TIPS["windows_open"]
         )
 
         self.room_manual_flow_var = tk.StringVar()
@@ -1406,7 +1856,14 @@ class App:
             group,
             "Nivel de inercia térmica",
             self.room_thermal_profile_var,
-            list(THERMAL_MASS_PRESETS.keys()) + ["Personalizada"]
+            list(THERMAL_MASS_PRESETS.keys()) + ["Personalizada"],
+            tooltip=(
+                "Perfil de inercia: fija thermal_mass_j_m2k con valores de "
+                "referencia (ligera 30 000, media 60 000, pesada 120 000, muy "
+                "pesada 200 000 J/m²K). Es la capacidad térmica de la masa "
+                "constructiva por m² de suelo; a mayor valor, más lenta es la "
+                "respuesta de la estancia y menor el pico de temperatura."
+            )
         )
         self.room_thermal_profile_combo.bind(
             "<<ComboboxSelected>>",
@@ -1418,7 +1875,15 @@ class App:
             group,
             "Perfil de acabado / mobiliario",
             self.room_finish_profile_var,
-            list(ROOM_FINISH_PRESETS.keys()) + ["Personalizado"]
+            list(ROOM_FINISH_PRESETS.keys()) + ["Personalizado"],
+            tooltip=(
+                "Perfil de acabado: ajusta a la vez el amortiguamiento "
+                "higroscópico, el acoplamiento aire-masa y la fracción solar "
+                "directa a masa con valores típicos de cada tipo de "
+                "superficie. Alicatado amortigua poco; yeso con mobiliario, "
+                "bastante; madera, textiles o arcilla, mucho. Después se "
+                "puede afinar cada parámetro por separado."
+            )
         )
         self.room_finish_combo.bind(
             "<<ComboboxSelected>>",
@@ -1429,21 +1894,24 @@ class App:
         self._add_room_variable_row(
             group, "Amortiguamiento higroscópico",
             self.room_hygro_buffer_var, entry_width,
-            tooltip="Vacío: se usa el valor global de Configuración general."
+            tooltip=PARAMETER_TIPS["hygroscopic_buffer_factor"] +
+            " Vacío: se usa el valor global de Configuración general."
         )
 
         self.room_coupling_h_var = tk.StringVar(value="")
         self._add_room_variable_row(
             group, "Acoplamiento aire-masa (W/m²K)",
             self.room_coupling_h_var, entry_width,
-            tooltip="Vacío: se usa el valor global de Configuración general."
+            tooltip=PARAMETER_TIPS["internal_coupling_w_m2k"] +
+            " Vacío: se usa el valor global de Configuración general."
         )
 
         self.room_solar_mass_frac_var = tk.StringVar(value="")
         self._add_room_variable_row(
             group, "Fracción solar directa a masa",
             self.room_solar_mass_frac_var, entry_width,
-            tooltip="Vacío: se usa el valor global de Configuración general."
+            tooltip=PARAMETER_TIPS["solar_mass_fraction"] +
+            " Vacío: se usa el valor global de Configuración general."
         )
 
         # ------------------------- Ocupación y ganancias ------------------
@@ -1463,7 +1931,8 @@ class App:
         self.room_heater_enabled_var = tk.BooleanVar(value=False)
         self._add_room_check(
             group, "Calefacción disponible en esta estancia",
-            self.room_heater_enabled_var
+            self.room_heater_enabled_var,
+            tooltip=PARAMETER_TIPS["heater_enabled"]
         )
 
         self.room_heating_type_var = tk.StringVar(value="butane")
@@ -1471,14 +1940,16 @@ class App:
             group,
             "Tipo de calefacción",
             self.room_heating_type_var,
-            ("butane", "electric", "heat_pump")
+            ("butane", "electric", "heat_pump"),
+            tooltip=PARAMETER_TIPS["heating_type"]
         )
         self.room_heating_type_var.trace_add("write", self._invalidate_simulation)
 
         self.room_butane_flued_var = tk.BooleanVar(value=False)
         self._add_room_check(
             group, "Butano con evacuación exterior (chimenea)",
-            self.room_butane_flued_var
+            self.room_butane_flued_var,
+            tooltip=PARAMETER_TIPS["butane_flued"]
         )
 
         self._add_room_field(
@@ -1492,7 +1963,8 @@ class App:
         self.room_dehumidifier_enabled_var = tk.BooleanVar(value=False)
         self._add_room_check(
             group, "Deshumidificador disponible en esta estancia",
-            self.room_dehumidifier_enabled_var
+            self.room_dehumidifier_enabled_var,
+            tooltip=PARAMETER_TIPS["dehumidifier_enabled"]
         )
 
         self._add_room_field(
@@ -1844,13 +2316,21 @@ class App:
         return (max(rows) + 1) if rows else 0
 
     def _add_room_field(self, group, label, key, typ, width=16):
-        """Etiqueta y campo numérico o de texto de la estancia."""
+        """Etiqueta y campo numérico o de texto de la estancia.
+
+        El globo descriptivo se toma de PARAMETER_TIPS por la clave de la
+        configuración, de modo que la explicación sea la misma en la pestaña
+        de estancias y en la general.
+        """
 
         row = self._next_room_row(group)
 
-        ttk.Label(group, text=label).grid(
-            row=row, column=0, sticky="w", padx=6, pady=2
-        )
+        label_widget = ttk.Label(group, text=label)
+        label_widget.grid(row=row, column=0, sticky="w", padx=6, pady=2)
+
+        tip = PARAMETER_TIPS.get(key)
+        if tip:
+            ToolTip(label_widget, tip)
 
         var = tk.StringVar()
         self.room_form_vars[key] = var
@@ -1877,14 +2357,16 @@ class App:
             row=row, column=1, sticky="w", padx=6, pady=2
         )
 
-    def _add_room_combo(self, group, label, var, values):
+    def _add_room_combo(self, group, label, var, values, tooltip=None):
         """Etiqueta y lista desplegable de la estancia."""
 
         row = self._next_room_row(group)
 
-        ttk.Label(group, text=label).grid(
-            row=row, column=0, sticky="w", padx=6, pady=2
-        )
+        label_widget = ttk.Label(group, text=label)
+        label_widget.grid(row=row, column=0, sticky="w", padx=6, pady=2)
+
+        if tooltip:
+            ToolTip(label_widget, tooltip)
 
         combo = ttk.Combobox(
             group, textvariable=var, values=values, state="readonly", width=20
@@ -1893,14 +2375,22 @@ class App:
 
         return combo
 
-    def _add_room_check(self, group, label, var):
-        """Casilla de verificación dentro de un grupo."""
+    def _add_room_check(self, group, label, var, tooltip=None):
+        """Casilla de verificación dentro de un grupo.
+
+        La casilla es también la etiqueta: el globo se engancha al propio
+        checkbutton para que aparezca al pasar el ratón por el texto.
+        """
 
         row = self._next_room_row(group)
 
-        ttk.Checkbutton(group, text=label, variable=var).grid(
+        control = ttk.Checkbutton(group, text=label, variable=var)
+        control.grid(
             row=row, column=0, columnspan=2, sticky="w", padx=6, pady=2
         )
+
+        if tooltip:
+            ToolTip(control, tooltip)
 
     def _add_u_row(self, group, key, label, width=16, tooltip=None):
         """Transmitancia con su composición constructiva de referencia."""
@@ -3029,11 +3519,13 @@ class App:
         )
         self.conn_b_combo.pack(side="left", padx=4)
 
-        ttk.Label(row1, text="Tipo:").pack(side="left", padx=2)
+        type_label = ttk.Label(row1, text="Tipo:")
+        type_label.pack(side="left", padx=2)
+        ToolTip(type_label, PARAMETER_TIPS["connection_type"])
         self.conn_type_combo = ttk.Combobox(
             row1,
             textvariable=self.conn_type_var,
-            values=("open", "ajar", "closed_gap", "custom"),
+            values=("open", "ajar", "closed_gap", "closed", "custom"),
             state="readonly",
             width=12
         )
@@ -3047,14 +3539,49 @@ class App:
         self.conn_opening_factor_var = tk.StringVar(value="1.0")
         self.conn_flow_var = tk.StringVar(value="")
 
-        ttk.Label(row2, text="Factor transf. vent. (0-1):").pack(side="left", padx=2)
+        factor_label = ttk.Label(row2, text="Factor transf. vent. (0-1):")
+        factor_label.pack(side="left", padx=2)
+        ToolTip(factor_label, PARAMETER_TIPS["connection_transfer"])
         ttk.Entry(row2, textvariable=self.conn_factor_var, width=7).pack(side="left", padx=4)
 
-        ttk.Label(row2, text="Apertura efectiva (0-1):").pack(side="left", padx=2)
+        open_label = ttk.Label(row2, text="Apertura efectiva (0-1):")
+        open_label.pack(side="left", padx=2)
+        ToolTip(open_label, PARAMETER_TIPS["connection_opening"])
         ttk.Entry(row2, textvariable=self.conn_opening_factor_var, width=7).pack(side="left", padx=4)
 
-        ttk.Label(row2, text="Caudal custom m³/h:").pack(side="left", padx=2)
+        flow_label = ttk.Label(row2, text="Caudal custom m³/h:")
+        flow_label.pack(side="left", padx=2)
+        ToolTip(flow_label, PARAMETER_TIPS["connection_flow"])
         ttk.Entry(row2, textvariable=self.conn_flow_var, width=10).pack(side="left", padx=4)
+
+        # Geometría de la puerta y conducción de la hoja. Antes no se podían
+        # editar y el motor usaba siempre 0,82 x 2,03 m y U = 2,0 W/m²K. Son
+        # justamente los datos que deciden cuánto calor pasa por una puerta
+        # cerrada, así que deben estar a la vista.
+        row3 = ttk.Frame(edit_box)
+        row3.pack(fill="x", padx=6, pady=4)
+
+        self.conn_width_var = tk.StringVar(value="0.82")
+        self.conn_height_var = tk.StringVar(value="2.03")
+        self.conn_cd_var = tk.StringVar(value="0.62")
+        self.conn_door_u_var = tk.StringVar(value="2.0")
+
+        for text, var, width, tip in [
+            ("Ancho (m):", self.conn_width_var, 7,
+             PARAMETER_TIPS["connection_width"]),
+            ("Alto (m):", self.conn_height_var, 7,
+             PARAMETER_TIPS["connection_height"]),
+            ("Coef. descarga (0-1):", self.conn_cd_var, 7,
+             PARAMETER_TIPS["connection_discharge"]),
+            ("U hoja cerrada (W/m²K):", self.conn_door_u_var, 7,
+             PARAMETER_TIPS["connection_door_u"]),
+        ]:
+            label = ttk.Label(row3, text=text)
+            label.pack(side="left", padx=2)
+            ToolTip(label, tip)
+            entry = ttk.Entry(row3, textvariable=var, width=width)
+            entry.pack(side="left", padx=4)
+            entry.bind("<KeyRelease>", self._invalidate_simulation, add="+")
 
         btns = ttk.Frame(edit_box)
         btns.pack(fill="x", padx=6, pady=(2, 6))
@@ -3130,10 +3657,14 @@ class App:
         )
 
     def _on_connection_type_changed(self, event=None):
-        """Carga el factor de apertura predeterminado del tipo de puerta elegido."""
+        """Carga la geometría y la apertura de referencia del tipo elegido."""
         conn_type = self.conn_type_var.get().strip() or "open"
         defaults = DOOR_DEFAULTS.get(conn_type, DOOR_DEFAULTS["open"])
         self.conn_opening_factor_var.set(str(defaults.get("opening_factor", 1.0)))
+        self.conn_width_var.set(str(defaults.get("width_m", 0.82)))
+        self.conn_height_var.set(str(defaults.get("height_m", 2.03)))
+        self.conn_cd_var.set(str(defaults.get("discharge_coefficient", 0.62)))
+        self.conn_door_u_var.set(str(defaults.get("door_u_w_m2k", 2.0)))
 
     def _refresh_connections(self):
         room_names = [r.get("name", "") for r in self.cfg.get("rooms", [])]
@@ -3175,6 +3706,16 @@ class App:
         self.conn_opening_factor_var.set(str(conn.get("opening_factor", default_opening)))
         flow = conn.get("airflow_m3_h", conn.get("flow_m3_h"))
         self.conn_flow_var.set("" if flow is None else str(flow))
+
+        defaults = DOOR_DEFAULTS.get(conn.get("type", "open"), DOOR_DEFAULTS["open"])
+        self.conn_width_var.set(str(conn.get("width_m", defaults["width_m"])))
+        self.conn_height_var.set(str(conn.get("height_m", defaults["height_m"])))
+        self.conn_cd_var.set(str(conn.get(
+            "discharge_coefficient", defaults["discharge_coefficient"]
+        )))
+        self.conn_door_u_var.set(str(conn.get(
+            "door_u_w_m2k", defaults["door_u_w_m2k"]
+        )))
 
     def _connection_cell_choices(self, column):
         """Valores admitidos al editar una celda de la tabla de conexiones."""
@@ -3311,13 +3852,29 @@ class App:
 
         base.setdefault("partition_ua_w_k", 0.0)
 
+        width = self._to_float(self.conn_width_var.get())
+        height = self._to_float(self.conn_height_var.get())
+        cd_value = self._to_float(self.conn_cd_var.get())
+        door_u = self._to_float(self.conn_door_u_var.get())
+
+        if width <= 0.0 or height <= 0.0:
+            raise ValueError("El ancho y el alto de la puerta deben ser positivos.")
+        if not 0.05 <= cd_value <= 1.0:
+            raise ValueError("El coeficiente de descarga debe estar entre 0,05 y 1.")
+        if not 0.0 < door_u <= 10.0:
+            raise ValueError("La U de la hoja debe estar entre 0 y 10 W/m²K.")
+
         base.update({
             "room_a": room_a,
             "room_b": room_b,
             "type": ctype,
             "ventilation_transfer_factor": factor,
             "opening_factor": opening_factor,
-            "airflow_m3_h": flow
+            "airflow_m3_h": flow,
+            "width_m": width,
+            "height_m": height,
+            "discharge_coefficient": cd_value,
+            "door_u_w_m2k": door_u
         })
 
         return base
@@ -3714,7 +4271,8 @@ class App:
 
             if key in (
                 "heating_type",
-                "solar_date"
+                "solar_date",
+                "solar_hour_reference"
             ):
                 self.cfg[key] = value
 
@@ -3730,6 +4288,12 @@ class App:
                     None if not value
                     else self._to_float(value)
                 )
+
+            elif key == "adjacent_air_temperature":
+                # Un campo vacío no debe romper la simulación cuando el aire
+                # anexo está desactivado: se conserva el último valor válido.
+                if value:
+                    self.cfg[key] = self._to_float(value)
 
             else:
                 self.cfg[key] = self._to_float(value)

@@ -479,3 +479,88 @@ def test_hourly_profile_is_normalized_to_24_slots():
     assert slots[0]["target_rh"] == pytest.approx(55.5)
     assert slots[1]["heater_available"] is True
     assert slots[2] == {}
+
+
+# ---------------------------------------------------------------------------
+# Aire anexo en forjados sin contacto con el exterior
+# ---------------------------------------------------------------------------
+
+def test_partition_air_is_exterior_by_default():
+    config = _single_room_config()
+
+    assert engine.partition_air_temperature(config, 5.0) == pytest.approx(5.0)
+
+
+def test_partition_air_uses_fixed_temperature_when_enabled():
+    config = _single_room_config()
+    config["adjacent_air_enabled"] = True
+    config["adjacent_air_temperature"] = 17.5
+
+    assert engine.partition_air_temperature(config, 5.0) == pytest.approx(17.5)
+
+
+def test_exposed_floor_transfers_to_adjacent_air():
+    config = _single_room_config(
+        floor_against_ground=False, floor_exposed_area=20.0, floor_u=1.0,
+        roof_u=0.0, wall_area=0.0, window_area=0.0,
+    )
+    config["adjacent_air_enabled"] = True
+    config["adjacent_air_temperature"] = 18.0
+    room = engine.Room(config["rooms"][0])
+    weather = {"temperature": 4.0, "solar": 0.0, "hour": 4}
+
+    envelope = room.envelope_conductance_and_equivalent_temp(config, weather)
+
+    # Solo hay forjado: la temperatura equivalente es la del aire anexo, no la
+    # del aire exterior.
+    assert envelope[0] == pytest.approx(20.0, rel=1e-6)
+    assert envelope[1] == pytest.approx(18.0, rel=1e-6)
+
+
+def test_exposed_floor_transfers_to_exterior_when_disabled():
+    config = _single_room_config(
+        floor_against_ground=False, floor_exposed_area=20.0, floor_u=1.0,
+        roof_u=0.0, wall_area=0.0, window_area=0.0,
+    )
+    config["adjacent_air_enabled"] = False
+    room = engine.Room(config["rooms"][0])
+    weather = {"temperature": 4.0, "solar": 0.0, "hour": 4}
+
+    envelope = room.envelope_conductance_and_equivalent_temp(config, weather)
+
+    assert envelope[1] == pytest.approx(4.0, rel=1e-6)
+
+
+def test_ceiling_to_attic_uses_adjacent_air_when_enabled():
+    config = _single_room_config(
+        roof_area=0.0, roof_u=0.8, floor_against_ground=True,
+        floor_area=20.0, floor_ground_u=0.0, wall_area=0.0,
+        window_area=0.0,
+    )
+    config["adjacent_air_enabled"] = True
+    config["adjacent_air_temperature"] = 19.0
+    room = engine.Room(config["rooms"][0])
+    weather = {"temperature": 5.0, "solar": 0.0, "hour": 22}
+
+    assert room.is_partition_ceiling() is True
+    envelope = room.envelope_conductance_and_equivalent_temp(config, weather)
+
+    # Por la noche la sol-aire sería inferior a la del aire exterior; con aire
+    # anexo el techo transfiere a 19 °C.
+    assert envelope[3] == pytest.approx(19.0, rel=1e-6)
+    assert envelope[1] == pytest.approx(19.0, rel=1e-6)
+
+
+def test_adjacent_air_keeps_room_warmer_in_simulation():
+    def run(enabled):
+        config = _single_room_config(
+            floor_against_ground=False, floor_exposed_area=15.0, floor_u=1.2,
+            roof_u=0.0, wall_area=0.0, window_area=0.0,
+            heater_enabled=False, air_changes_h=0.0,
+        )
+        config["adjacent_air_enabled"] = enabled
+        config["adjacent_air_temperature"] = 18.0
+        result = engine.simulate(config, hours=6, substep_minutes=60)
+        return result["rooms"]["TEST"][-1]["tin"]
+
+    assert run(True) > run(False) + 1.0

@@ -1,16 +1,271 @@
 # -*- coding: utf-8 -*-
 """
-SIMULADOR HIGROTERMICO SIMPLIFICADO DE VIVIENDA
+SIMULADOR HIGROTÉRMICO SIMPLIFICADO DE VIVIENDA
 Compatible con Python 3.8.
 CoolProp HumidAirProp se utiliza si está instalado; existe alternativa psicrométrica.
 
-Modelo:
-- Un nodo térmico y uno de humedad por estancia.
-- Al simular la vivienda completa, cada estancia conserva su propio nodo térmico y de humedad.
- Las estancias intercambian energía y humedad a través de las conexiones configuradas..
-- Paso temporal configurable (por defecto 1 hora).
-- Transmisión, ventilación, ganancias internas/solares, calefacción,
-  deshumidificación y riesgo de condensación superficial.
+Este documento de módulo es la referencia en lenguaje natural del modelo. Se
+puede entender qué se calcula, con qué hipótesis y dónde está cada decisión sin
+leer el código. Las funciones y clases repiten después la explicación concreta
+de su parte.
+
+================================================================================
+1. ALCANCE Y FILOSOFÍA DEL MODELO
+================================================================================
+El programa estima, hora a hora, la temperatura y la humedad del aire de cada
+estancia de una vivienda, el consumo de los equipos y el riesgo de condensación
+superficial. No es un CFD ni un modelo de transferencia de calor
+multidimensional: es un modelo zonal de parámetros concentrados, pensado para
+comparar escenarios (aislamiento, ventilación, equipos, horarios) y no para
+certificar el comportamiento real de una construcción.
+
+La regla de diseño es que cada fenómeno tenga una representación explícita,
+sencilla y auditable, y que toda magnitud que el usuario pueda querer cambiar
+esté en la configuración y visible en la interfaz. Cuando una hipótesis es
+discutible, se documenta aquí y se deja un parámetro para alterarla, en lugar
+de esconderla en una constante.
+
+Unidades: SI salvo indicación. Temperaturas en °C, potencias en W, energías en
+J, caudales de aire en m³/h, humedad específica en kg de vapor por kg de aire
+seco (kg/kg) y humedad relativa en %. La interfaz muestra la humedad específica
+en g/kg.
+
+================================================================================
+2. NODOS DE CADA ESTANCIA
+================================================================================
+Cada estancia se representa con dos nodos térmicos y un nodo de humedad:
+
+  - Nodo de aire: masa de aire seco del volumen de la estancia, con su
+    capacidad térmica C_aire = m_seco · (cp_aire + cp_vapor · w). Es el nodo que
+    se mide como "temperatura seca" y el que intercambia calor con el exterior,
+    con las estancias vecinas y con los equipos.
+
+  - Nodo de masa: la masa constructiva acoplada al aire (suelo, techos,
+    tabiques, mobiliario pesado), con capacidad C_masa = thermal_mass_j_m2k ·
+    superficie en planta. No tiene temperatura superficial propia: es un único
+    nodo de inercia. El acoplamiento con el aire es convectivo-radiativo y vale
+    internal_coupling_w_m2k · INTERNAL_AREA_FACTOR · superficie en planta. Se
+    supone un área interna efectiva de 3,5 veces la superficie en planta (suelo
+    + techo + tabiques), de modo que el coeficiente por m² de suelo queda en el
+    entorno de 25-30 W/m²K, coherente con la suma de convección y radiación de
+    una habitación amueblada.
+
+  - Nodo de humedad: la cantidad de vapor del aire, expresada como humedad
+    específica w. La capacidad de humedad no es solo la del aire: los
+    materiales adsorbentes (yeso, madera, textiles, papel) captan y ceden vapor
+    y amortiguan las variaciones. Se modela multiplicando la masa de aire seco
+    por hygroscopic_buffer_factor, que actúa como capacidad efectiva de vapor.
+    Con 1,0 el recinto se comporta como aire puro; con 2,5 (valor habitual en
+    una vivienda amueblada) una ganancia de vapor produce la mitad de salto de
+    humedad específica que en aire desnudo. Este factor no cambia la cantidad
+    de vapor generada: cambia cuánto se nota en la humedad del aire.
+
+La temperatura de la masa y la humedad del aire son independientes: la masa no
+adsorbe vapor en este modelo (el amortiguamiento higroscópico se aplica al nodo
+de humedad mediante el factor anterior, no con un cuarto nodo).
+
+================================================================================
+3. INTEGRACIÓN TEMPORAL
+================================================================================
+La simulación avanza por horas (0-23) y, dentro de cada hora, por subpasos
+configurables (por defecto 15 minutos, es decir, cuatro subpasos por hora).
+Cada subpaso:
+
+  1. Calcula las condiciones exteriores de la hora (temperatura, HR, radiación,
+     viento) y las condiciones sol-aire de cada paño.
+  2. Calcula el intercambio de aire y calor con las estancias vecinas.
+  3. Calcula la ventilación exterior, las ganancias internas y solares, la
+     calefacción y la deshumidificación.
+  4. Integra el sistema acoplado aire-masa con la solución analítica exacta de
+     dos nodos lineales (ver exact_2node_thermal_step), no con Euler. Esto evita
+     que un subpaso demasiado largo con mucha ventilación produzca
+     inestabilidad numérica o temperaturas negativas.
+  5. Actualiza la humedad, descuenta la condensación superficial y reparte el
+     calor latente.
+
+La solución exacta de dos nodos es la razón por la que el resultado no depende
+del tamaño de subpaso de forma apreciable, salvo por la variación de las
+condiciones de contorno dentro de la hora, que se mantienen constantes.
+
+================================================================================
+4. ENVOLVENTE Y CONDICIONES DE CONTORNO
+================================================================================
+Cada cerramiento se resume en una transmitancia U y una superficie. No se
+resuelve la conducción transitoria dentro del cerramiento: se supone régimen
+estacionario en cada subpaso y la inercia se concentra en el nodo de masa
+interior. Es una simplificación habitual en modelos zonales de este tamaño.
+
+Muros exteriores: cada paño puede tener su orientación y su U (wall_groups).
+La temperatura exterior de cada paño es la sol-aire:
+
+    T_sol-aire = T_exterior + alfa · I_paño / h_ext - pérdida_cielo
+
+con alfa = exterior_absorptance, h_ext = 25 W/m²K y una pérdida por radiación
+nocturna de 2 K con radiación difusa baja y 0,5 K con radiación alta. La
+irradiancia sobre el paño se obtiene con el modelo solar (posición del sol,
+incidencia directa y difusa, albedo con solar_ground_reflectance).
+
+Cubierta: igual, con la irradiancia sobre el plano inclinado definido por
+roof_tilt_deg y roof_azimuth_deg.
+
+Ventanas: U constante y temperatura exterior seca, sin sol-aire, porque el
+vidrio tiene poca absortividad y su ganancia solar se contabiliza aparte como
+ganancia interna (solar_factor, solar_shading_factor, área acristalada).
+
+Suelo: el criterio es explícito y depende de la casilla "suelo en contacto con
+el terreno" de cada estancia:
+
+  - Si está marcada, el forjado es una solera y transfiere con el terreno a
+    ground_temperature, usando floor_ground_u (si está vacía, floor_u). El
+    terreno es un sumidero estable, no sigue la temperatura exterior.
+  - Si no está marcada, el forjado separa de otro espacio. Ese espacio se
+    asimila por defecto al aire exterior, con floor_u y la superficie
+    floor_exposed_area (si es 0, la superficie en planta completa). Es la
+    hipótesis conservadora en invierno: el piso de abajo sin calefacción se
+    supone tan frío como la calle.
+  - Si el usuario activa adjacent_air_enabled, ese espacio deja de ser el
+    exterior y pasa a ser un aire a temperatura fija adjacent_air_temperature.
+    Sirve para representar un edificio de varias plantas, donde el piso anexo
+    suele estar a una temperatura intermedia, o una buhardilla. La misma
+    temperatura se aplica al techo cuando no hay cubierta propia (roof_area = 0)
+    y solo existe un forjado hacia el desván.
+
+Techo: si roof_area > 0 hay cubierta y se usa la sol-aire de la cubierta. Si
+roof_area = 0 pero roof_u > 0, se interpreta que la estancia tiene un forjado
+superior y no una cubierta: la superficie es la superficie en planta y su
+temperatura exterior es la del aire anexo si está activado, o la sol-aire de la
+cubierta en caso contrario.
+
+La UA total de la envolvente es la suma de muros, cubierta, suelo en terreno,
+suelo expuesto y ventanas. Para condensación se calcula además la temperatura
+superficial interior de cada cerramiento:
+
+    T_si = T_aire - U · R_si · (T_aire - T_exterior_cerramiento)
+
+con R_si = 0,13 m²K/W. Esta expresión es la del régimen estacionario con
+resistencia superficial interior; es una estimación, no un cálculo de puentes
+térmicos.
+
+================================================================================
+5. VENTILACIÓN E INFILTRACIÓN
+================================================================================
+Cada estancia tiene una renovación base air_changes_h (infiltración y
+ventilación permanente) que se aplica siempre. Sobre ella:
+
+  - La apertura de ventanas añade caudal según el modo (single_sided o cross),
+    la fracción de apertura, la altura de apertura y el coeficiente de descarga.
+    Con ΔT pequeño se usa una velocidad mínima para no anular el caudal.
+  - La ventilación automática por humedad se activa solo si el aire exterior
+    puede acercar la estancia a su consigna, es decir, si su humedad específica
+    es menor que la de consigna. Si el exterior está más húmedo, ventilar
+    empeoraría la humedad y el control no lo hace. El caudal adicional está
+    limitado por ventilation_max_ach.
+  - El aire exterior aporta o retira calor según la diferencia de entalpía
+    sensible y vapor según la diferencia de humedad específica. La ventilación
+    nunca se trata como una pérdida de calor fija.
+
+================================================================================
+6. INTERCAMBIO ENTRE ESTANCIAS
+================================================================================
+Cada conexión une dos estancias y tiene un tipo:
+
+  - open: puerta abierta. Caudal por flotabilidad (diferencia de densidad entre
+    las dos estancias) más una mezcla turbulenta mínima, más la fracción del
+    caudal de ventana de cualquiera de las dos estancias que induce movimiento a
+    través del hueco (ventilation_transfer_factor).
+  - ajar: puerta entornada, con apertura efectiva pequeña.
+  - closed_gap: puerta cerrada con rendija (apertura efectiva del 1,5 %).
+  - closed: puerta totalmente cerrada. No hay caudal de aire, pero sí
+    conducción a través de la hoja: U_hoja · ancho · alto, con U_hoja = 2,0
+    W/m²K por defecto (door_u_w_m2k). Sin este término una puerta cerrada sería
+    un aislamiento perfecto, lo que no es realista.
+  - custom: caudal fijo en m³/h, sin flotabilidad.
+
+La conducción por el tabique o la hoja se aplica como un acoplamiento lineal
+entre las temperaturas de aire de las dos estancias (partition_ua_w_k o, para
+puertas cerradas, la hoja). El intercambio de aire se resuelve con la misma
+solución exponencial exacta que el resto del modelo, de modo que un caudal muy
+grande entre dos estancias no produce oscilaciones. Los caudales y las
+conductancias se limitan para que ningún subpaso pueda mover más del 90 % de la
+masa o de la capacidad de un nodo.
+
+================================================================================
+7. GANANCIAS, EQUIPOS Y CONTROL
+================================================================================
+Ganancias internas: personas (sensible_gain_per_person_w y
+moisture_per_person_g_h) e internal_gain_w de aparatos. La ocupación se define
+por horas 0-23 con la hora final inclusiva; si el inicio es mayor que el fin,
+el horario cruza la medianoche.
+
+Ganancias solares: la radiación que atraviesa los huecos se reparte entre aire
+y masa según solar_mass_fraction. La parte que va a la masa calienta el nodo de
+inercia y no eleva inmediatamente la temperatura del aire; la parte que va al
+aire sí. Este reparto es la forma de representar que el sol que entra por una
+ventana incide en el suelo y los muros antes de calentar el aire.
+
+Calefacción: si la estancia tiene calefacción disponible y su temperatura está
+por debajo de la consigna, aporta heater_kw hasta alcanzarla. No modula: en
+cada subpaso está encendida o apagada, y el tiempo de funcionamiento se acumula
+en minutos. El tipo de calefacción decide el reparto de pérdidas y el vapor
+aportado: butano sin evacuación añade combustion_moisture_g_kwh por kWh
+consumido; con evacuación exterior no; eléctrica y bomba de calor no añaden
+vapor. La bomba de calor consume heater_kw / heat_pump_cop.
+
+Deshumidificador: extrae agua solo si la humedad específica supera la consigna
+y su capacidad efectiva (dehumidifier_l_day corregida por temperatura y HR)
+lo permite. Su consumo eléctrico heater se contabiliza con
+dehumidifier_power_kw y su aportación térmica con dehumidifier_heat_factor; el
+calor latente de la condensación se suma aparte.
+
+Consignas de humedad: la consigna es de humedad relativa a la temperatura
+objetivo (target_rh a target_temperature), no a la temperatura real. Se
+convierte una sola vez en humedad específica de referencia. La razón es que la
+humedad absoluta es la magnitud que se conserva y la que determina el confort y
+el riesgo de moho al calentar; una consigna de HR a la temperatura real haría
+que una estancia fría pidiera deshumidificación permanente aunque su aire
+estuviera seco. Como protección adicional existe max_rh_actual: un techo de HR
+medido a la temperatura real, que activa la deshumidificación si, aun siendo
+correcta la humedad absoluta, la estancia está tan fría que su HR real es
+excesiva. Con 0 se desactiva.
+
+================================================================================
+8. CONDESACIÓN SUPERFICIAL
+================================================================================
+Para cada cerramiento se calcula T_si y se compara la humedad específica del
+aire con la de saturación a T_si. Si w > w_sat(T_si), se estima un flujo de
+condensación por difusión con la analogía de Lewis:
+
+    m_cond = beta · A · (w - w_sat(T_si)),  beta = 0,003 kg/m²s
+
+La masa condensada se limita para no llevar el aire por debajo de la saturación
+de la superficie más fría. El calor latente liberado se reparte entre masa y
+aire según surface_latent_mass_fraction. La condensación se acumula por hora y
+se muestra como gramos y como proporción del total diario. El modelo detecta
+condensación, no la cantidad exacta: beta es una constante de ingeniería y la
+difusión real depende del material y de la película superficial.
+
+================================================================================
+9. PERFILES HORARIOS POR ESTANCIA
+================================================================================
+Cada estancia puede definir, para cada hora 0-23, una temperatura objetivo, una
+HR objetivo y la disponibilidad de calefacción, deshumidificador y ventilación.
+Un valor vacío hereda el de la estancia y, si tampoco existe, el global. Así se
+puede limitar la calefacción a unas horas, apagar el deshumidificador de noche o
+bajar la consigna en horas sin ocupación sin duplicar estancias.
+
+================================================================================
+10. SIMPLIFICACIONES Y LÍMITES
+================================================================================
+- Un solo nodo de masa por estancia: no hay estratificación vertical ni
+  temperatura superficial distinta por orientación.
+- Conducción estacionaria en los cerramientos: no se modela el desfase térmico
+  dentro del muro, solo la inercia interior.
+- La humedad de la masa no se resuelve: el amortiguamiento higroscópico es un
+  factor de capacidad, no una isoterma de adsorción.
+- El aire anexo, si se activa, es isotermo: no se realimenta con la estancia.
+- Los puentes térmicos no se modelan por separado; deben incluirse en la U.
+- La radiación solar se calcula con un modelo de cielo claro corregido por
+  nubosidad; no sustituye a un fichero horario medido.
 
 IMPORTANTE:
 Los valores geométricos iniciales son ejemplos heredados/adaptados, no una
@@ -113,8 +368,28 @@ DEFAULT_CONFIG = {
     "heat_pump_cop": 3.0,
     # "combustion_moisture_g_kwh": 75.0, # esta infravalorado...
     "combustion_moisture_g_kwh": 121.1,
+    # Absortancia solar de la cara exterior de muros y cubierta. Decide cuánto
+    # sube la temperatura sol-aire con la radiación incidente (0,3 en colores
+    # claros; 0,85-0,9 en superficies negras o pizarra).
     "exterior_absorptance": 0.55,
+    # Temperatura del terreno a la que transfiere una solera. El terreno no
+    # sigue la temperatura exterior: actúa como sumidero estable, amortiguado
+    # y desfasado respecto al aire. 14 °C es un valor habitual en clima
+    # templado a poca profundidad.
     "ground_temperature": 14.0,
+
+    # --- Aire al otro lado de un forjado horizontal ----------------------
+    # Una estancia que no está en contacto con el terreno (o cuyo techo da a
+    # un desván) separa su aire interior de otro espacio a través de un
+    # forjado. Por defecto ese espacio se asimila al aire exterior, que es la
+    # hipótesis conservadora en invierno. Si adjacent_air_enabled es True, se
+    # trata como un aire a temperatura fija, útil para representar el piso
+    # anexo de un edificio de varias plantas o una buhardilla, que suelen
+    # estar más calientes que el exterior. La temperatura es isoterma: no se
+    # realimenta con la estancia ni con el clima.
+    "adjacent_air_enabled": False,
+    "adjacent_air_temperature": 18.0,
+
     # Parámetros del modelo extendido (2N + Buffering + Condensación en vidrios)
     "hygroscopic_buffer_factor": 2.5,      # Multiplicador de capacidad higroscópica (1.0 = solo aire, 2.5 = típico amueblado/yeso)
     "internal_coupling_w_m2k": 8.0,        # Coeficiente convectivo-radiativo aire <-> masa térmica (W/m²K)
@@ -310,35 +585,52 @@ ROOM_FINISH_PRESETS = {
 }
 
 # CONEXIONES ENTRE ESTANCIAS
+# Geometría y apertura de referencia por tipo de conexión. El usuario puede
+# sobrescribir ancho, alto, apertura efectiva, coeficiente de descarga y la U
+# de la hoja en cada conexión desde la pestaña de conexiones; estos valores
+# solo se usan cuando la conexión no trae el suyo.
 DOOR_DEFAULTS = {
     "open": {
         "width_m": 0.82,
         "height_m": 2.03,
         "opening_factor": 1.0,
-        "discharge_coefficient": 0.62
+        "discharge_coefficient": 0.62,
+        "door_u_w_m2k": 2.0
     },
     "ajar": {
         "width_m": 0.82,
         "height_m": 2.03,
         "opening_factor": 0.12,
-        "discharge_coefficient": 0.62
+        "discharge_coefficient": 0.62,
+        "door_u_w_m2k": 2.0
     },
     "closed_gap": {
         "width_m": 0.82,
         "height_m": 2.03,
         "opening_factor": 0.015,
-        "discharge_coefficient": 0.62
+        "discharge_coefficient": 0.62,
+        "door_u_w_m2k": 2.0
+    },
+    "closed": {
+        "width_m": 0.82,
+        "height_m": 2.03,
+        "opening_factor": 0.0,
+        "discharge_coefficient": 0.62,
+        "door_u_w_m2k": 2.0
     },
     "custom": {
         "width_m": 0.82,
         "height_m": 2.03,
         "opening_factor": 1.0,
-        "discharge_coefficient": 0.62
+        "discharge_coefficient": 0.62,
+        "door_u_w_m2k": 2.0
     }
 }
 
 # Transmitancia de una hoja de puerta interior cerrada (W/m²K). Una puerta
-# maciza de 4 cm ronda 2,0; una puerta ligera o con hueco, 2,5-3,0.
+# maciza de 4 cm ronda 2,0; una puerta ligera o con hueco, 2,5-3,0. Es el
+# valor de referencia de DOOR_DEFAULTS y el que se aplica si una conexión
+# antigua no trae door_u_w_m2k.
 DOOR_LEAF_U = 2.0
 
 SOLAR_ORIENTATIONS = {
@@ -363,6 +655,35 @@ GRAVITY = 9.80665
 def clamp(value, low, high):
     """Limita un valor al intervalo cerrado [low, high]."""
     return max(low, min(high, value))
+
+
+def partition_air_temperature(config, exterior_temperature):
+    """
+    Temperatura del aire que hay al otro lado de un forjado horizontal.
+
+    Se usa para el suelo de una estancia que no está en contacto con el
+    terreno y para el techo de una estancia que no tiene cubierta propia
+    (roof_area = 0): en ambos casos el cerramiento separa del piso de abajo,
+    del piso de arriba o de una buhardilla, no directamente del clima.
+
+    La configuración decide entre dos hipótesis:
+
+      - adjacent_air_enabled = False (por defecto): ese espacio se asimila al
+        aire exterior. Es la hipótesis conservadora en invierno y la que
+        reproduce el comportamiento de una vivienda sobre un bajo sin
+        calefacción.
+      - adjacent_air_enabled = True: se usa adjacent_air_temperature, una
+        temperatura fija. Representa un edificio de varias plantas, donde el
+        piso anexo está a una temperatura intermedia, o un desván cerrado.
+
+    El aire anexo es isotermo: no intercambia con el clima ni se realimenta
+    con la estancia. Es una condición de contorno, no un nodo del modelo.
+    """
+
+    if bool(config.get("adjacent_air_enabled", False)):
+        default = DEFAULT_CONFIG["adjacent_air_temperature"]
+        return float(config.get("adjacent_air_temperature", default))
+    return float(exterior_temperature)
 
 
 def occupancy_hours(start, end):
@@ -685,20 +1006,38 @@ class Room:
         return max(0.0, float(self.get("window_area", 0.0)))
 
     def floor_ground_area(self):
-        """Superficie de suelo en contacto con el terreno (m²)."""
+        """
+        Superficie de suelo en contacto con el terreno (m²).
+
+        La casilla floor_against_ground de la estancia decide el criterio:
+
+          - marcada: el forjado es una solera y toda la superficie en planta
+            transfiere con el terreno a ground_temperature;
+          - desmarcada: no hay superficie en contacto con el terreno (0 m²) y
+            la transferencia se resuelve con el aire del espacio anexo.
+
+        La superficie se toma de floor_area y no de floor_exposed_area porque
+        una solera ocupa necesariamente toda la planta de la estancia.
+        """
+
         if not bool(self.get("floor_against_ground", True)):
             return 0.0
         return max(0.0, float(self.get("floor_area", 0.0) or 0.0))
 
     def floor_exposed_area_effective(self):
         """
-        Superficie de forjado en contacto con el aire exterior (m²).
+        Superficie de forjado que separa del aire anexo o del exterior (m²).
 
-        Si la estancia no está en contacto con el terreno, el forjado da a una
-        estancia no calefactada o al exterior, que se asimila al aire exterior.
-        Cuando no se indica un área expuesta concreta se usa la superficie en
-        planta completa, que es el caso habitual.
+        Es la superficie que se usa cuando la estancia NO está en contacto con
+        el terreno. El forjado da a un espacio que, según la configuración
+        general, se asimila al aire exterior (hipótesis conservadora) o a un
+        aire anexo a temperatura fija (ver partition_air_temperature).
+
+        Si el usuario ha indicado una floor_exposed_area concreta se respeta;
+        si vale 0 se usa la superficie en planta completa, que es el caso
+        habitual de un forjado que ocupa toda la estancia.
         """
+
         if bool(self.get("floor_against_ground", True)):
             return 0.0
         area = max(0.0, float(self.get("floor_exposed_area", 0.0) or 0.0))
@@ -706,13 +1045,31 @@ class Room:
             return area
         return max(0.0, float(self.get("floor_area", 0.0) or 0.0))
 
+    def is_partition_ceiling(self):
+        """
+        Indica si el techo es un forjado hacia otro espacio y no una cubierta.
+
+        Se interpreta que hay cubierta cuando roof_area > 0: la estancia tiene
+        una superficie de cubierta propia y el clima actúa sobre ella. Si
+        roof_area = 0 pero roof_u > 0, la estancia está bajo un forjado
+        superior (desván, piso de arriba) y no bajo la cubierta: el área se
+        toma de la superficie en planta y la temperatura del otro lado es la
+        del aire anexo.
+        """
+
+        roof_area = float(self.get("roof_area", 0.0) or 0.0)
+        roof_u = float(self.get("roof_u", 0.0) or 0.0)
+        return roof_area <= 0.0 and roof_u > 0.0
+
     def roof_area_effective(self):
         """
-        Superficie de techo que separa del aire exterior o de un desván (m²).
+        Superficie de techo que separa del exterior o del espacio anexo (m²).
 
-        Si el techo da a un desván no acondicionado se asimila al exterior.
-        Cuando no se indica un área de cubierta se usa la superficie en planta.
+        Se usa roof_area si es positiva y, si no, la superficie en planta. La
+        temperatura al otro lado la decide el motor: sol-aire de la cubierta
+        si hay cubierta, o aire anexo si el techo es solo un forjado.
         """
+
         area = max(0.0, float(self.get("roof_area", 0.0) or 0.0))
         if area > 0.0:
             return area
@@ -1009,11 +1366,30 @@ class Room:
                                                  day_offset=0,
                                                  wall_conditions=None):
         """
-        Calcula UA de la envolvente (W/K) y la temperatura exterior efectiva
-        ponderada por conductancia, incorporando:
-        - Temperatura sol-aire en cubiertas y muros exteriores.
-        - Temperatura estable del terreno en soleras (floor_against_ground = True).
-        - Temperatura del aire exterior en vidrios y forjados ventilados.
+        Calcula UA de la envolvente (W/K), su temperatura exterior equivalente
+        ponderada por conductancia y las temperaturas de contorno de cada tipo
+        de cerramiento.
+
+        El motor no resuelve cada cerramiento por separado en el balance
+        térmico: agrupa todos los flujos en una sola conductancia UA y una sola
+        temperatura equivalente T_eq tal que UA · (T_aire - T_eq) reproduzca
+        exactamente la suma de flujos. Eso mantiene el sistema de dos nodos
+        lineal y permite integrarlo de forma analítica.
+
+        Temperaturas de contorno empleadas:
+
+          - Muros: sol-aire de cada paño, ponderada por área · U.
+          - Cubierta con roof_area > 0: sol-aire de la cubierta.
+          - Techo sin cubierta propia (roof_area = 0, roof_u > 0): es un
+            forjado hacia un espacio anexo. Su temperatura es la del aire
+            anexo si adjacent_air_enabled está activo y, si no, la sol-aire de
+            la cubierta, que es la hipótesis anterior.
+          - Suelo con floor_against_ground: ground_temperature, un sumidero
+            estable que no sigue el clima.
+          - Suelo sin contacto con el terreno: temperatura del aire anexo
+            (exterior por defecto), vía partition_air_temperature.
+          - Ventanas: temperatura seca exterior, sin sol-aire, porque su
+            ganancia solar se contabiliza como ganancia interna.
 
         wall_conditions permite reutilizar las condiciones de los paños ya
         calculadas en el mismo subpaso (el cálculo solar es el más caro).
@@ -1041,10 +1417,25 @@ class Room:
         weighted_wall_t = sum(area * u_value * t_sa for area, u_value, t_sa in wall_conditions)
         t_sol_air_wall = weighted_wall_t / ua_wall if ua_wall > 1e-9 else tout
 
-        # Temperatura del terreno (amortiguada respecto al aire exterior)
+        # Temperatura del terreno. Es una condición de contorno estable: el
+        # terreno a poca profundidad no sigue la temperatura del aire, sino su
+        # media anual amortiguada y desfasada.
         t_ground = float(config.get("ground_temperature", 0.65 * 14.0 + 0.35 * tout))
         t_floor_ground = t_ground
-        t_floor_exposed = tout
+
+        # Temperatura del espacio que hay al otro lado de un forjado
+        # horizontal: aire exterior por defecto, o aire anexo a temperatura
+        # fija si el usuario lo ha declarado. Se aplica al suelo sin contacto
+        # con el terreno y al techo cuando es solo un forjado (sin cubierta).
+        t_adjacent = partition_air_temperature(config, tout)
+        t_floor_exposed = t_adjacent
+        if self.is_partition_ceiling() and bool(config.get("adjacent_air_enabled", False)):
+            t_roof_ext = t_adjacent
+        else:
+            # Sin aire anexo declarado se conserva la hipótesis de cubierta
+            # sol-aire, incluso cuando el área se toma de la superficie en
+            # planta, para no alterar los resultados ya documentados.
+            t_roof_ext = t_sol_air_roof
 
         floor_u = max(0.0, float(self.get("floor_u", 0.0)))
         ground_u_raw = self.get("floor_ground_u")
@@ -1056,22 +1447,31 @@ class Room:
 
         ua_env = ua_wall + ua_roof + ua_floor_ground + ua_floor_exposed + ua_win
         if ua_env <= 1e-9:
-            return 0.0, tout, t_sol_air_wall, t_sol_air_roof, t_floor_ground
+            return 0.0, tout, t_sol_air_wall, t_roof_ext, t_floor_ground
 
-        weighted_t = weighted_wall_t + ua_roof * t_sol_air_roof
+        weighted_t = weighted_wall_t + ua_roof * t_roof_ext
         weighted_t += ua_floor_ground * t_floor_ground + ua_floor_exposed * t_floor_exposed
         weighted_t += ua_win * tout
         t_env_eq = weighted_t / ua_env
-        return ua_env, t_env_eq, t_sol_air_wall, t_sol_air_roof, t_floor_ground
+        return ua_env, t_env_eq, t_sol_air_wall, t_roof_ext, t_floor_ground
 
     def compute_surface_condensation(self, state, config, weather, psych,
                                     pressure, dt_s, day_offset=0,
                                     envelope=None, wall_conditions=None):
         """
-        Evalúa T_si = T_in - U * R_si * (T_in - T_ext_superficie) para cada cerramiento
-        de la estancia (vidrios, muros, cubierta, suelo) con R_si = 0.13 m²K/W.
-        Extrae vapor por difusión (relación de Lewis, beta = 0.003 kg/m²s) en todas
-        las superficies bajo punto de rocío y devuelve:
+        Evalúa T_si = T_in - U · R_si · (T_in - T_ext_superficie) para cada
+        cerramiento de la estancia (vidrios, muros, cubierta y suelo) con
+        R_si = 0.13 m²K/W y extrae vapor por difusión (analogía de Lewis,
+        beta = 0.003 kg/m²s) en todas las superficies que están por debajo del
+        punto de rocío.
+
+        La temperatura exterior de cada superficie es la misma que usa el
+        balance térmico, para que la condensación sea coherente con las
+        pérdidas: sol-aire en muros y cubierta, terreno en solera, y aire
+        exterior o anexo en el forjado sin contacto con el terreno y en el
+        techo que es solo un forjado.
+
+        Devuelve:
           - condensed_kg: masa total condensada en el subpaso (kg)
           - glass_condensed_kg: masa condensada específicamente en vidrios (kg)
           - latent_heat_w: potencia térmica latente liberada al interior (W)
@@ -1094,6 +1494,10 @@ class Room:
                 config, weather, day_offset
             )
 
+        # Misma condición de contorno que en el balance térmico: el forjado sin
+        # contacto con el terreno separa del aire anexo o del exterior.
+        t_floor_exposed = partition_air_temperature(config, tout)
+
         surfaces = [
             ("glass", self.window_area_total(), max(0.0, float(self.get("window_u", 0.0))), tout),
             ("roof", self.roof_area_effective(), max(0.0, float(self.get("roof_u", 0.0))), t_roof_ext)
@@ -1109,7 +1513,7 @@ class Room:
             surfaces.append(("floor_ground", ground_area, floor_u_ground, t_floor_ext))
         exposed_area = self.floor_exposed_area_effective()
         if exposed_area > 0.0:
-            surfaces.append(("floor_exposed", exposed_area, floor_u_exposed, tout))
+            surfaces.append(("floor_exposed", exposed_area, floor_u_exposed, t_floor_exposed))
 
         min_t_si = t_air
         total_cond_rate_kg_s = 0.0
@@ -2156,8 +2560,14 @@ def connection_ventilation_exchange(connection, q_window):
     El factor representa la fracción del caudal de ventilación que
     contribuye a la mezcla entre las estancias comunicadas.
 
-    No se interpreta como un flujo neto a través de la puerta.
+    No se interpreta como un flujo neto a través de la puerta. Una puerta
+    totalmente cerrada no deja pasar aire, así que devuelve 0 aunque el factor
+    de transferencia sea positivo: por esa puerta solo hay conducción de calor
+    a través de la hoja.
     """
+    if connection.get("type", "open") == "closed":
+        return 0.0
+
     factor = clamp(
         float(connection.get("ventilation_transfer_factor", 0.0)),
         0.0, 1.0
@@ -2585,10 +2995,12 @@ def exchange_air_between_rooms(room_map, states, connections, pressure, dt_s, co
     las conexiones de un nodo):
 
       - Caudal: la suma de caudales que atraviesa una estancia se limita
-        al 45 % de su masa de aire seco por subpaso (flow_scale).
-      - Conducción por tabiques: la suma de UA de las conexiones de una
-        estancia se limita al 45 % de su capacidad térmica por subpaso
-        (conduction_scale).
+        al 90 % de su masa de aire seco por subpaso (flow_scale).
+      - Conducción por tabiques y puertas cerradas: la suma de UA de las
+        conexiones de una estancia se limita al 90 % de su capacidad
+        térmica por subpaso (conduction_scale). El 90 % deja margen para
+        que la solución exponencial siga siendo monótona y no sobrepase
+        nunca el equilibrio con el nodo vecino.
 
     Ambos factores se aplican por igual a todas las aristas de la estancia,
     de modo que el reparto entre conexiones se mantiene y la solución sigue
@@ -2651,11 +3063,17 @@ def exchange_air_between_rooms(room_map, states, connections, pressure, dt_s, co
 
         ua_part = max(0.0, float(conn.get("partition_ua_w_k", 0.0)))
 
-        # Una puerta cerrada no tiene caudal de aire, pero sí conduce calor a
-        # través de la hoja. Antes solo se modelaba si el JSON traía
-        # partition_ua_w_k, de modo que una puerta cerrada no transfería nada.
+        # Una puerta cerrada no tiene caudal de aire (door_buoyancy_exchange
+        # devuelve 0 y connection_ventilation_exchange también), pero sí
+        # conduce calor a través de la hoja. Sin este término una puerta
+        # cerrada sería un aislamiento perfecto: dos estancias a 20 y 10 °C
+        # quedarían indefinidamente así, lo que no es realista. Se usa la U de
+        # la hoja, el ancho y el alto de la conexión, con 2,0 W/m²K como valor
+        # de referencia para una puerta maciza de 4 cm. Si la conexión trae
+        # partition_ua_w_k se respeta ese valor, porque entonces el usuario ha
+        # caracterizado el tabique completo y no solo la hoja.
         if ua_part <= 0.0 and conn.get("type") == "closed":
-            door_defaults = DOOR_DEFAULTS["open"]
+            door_defaults = DOOR_DEFAULTS["closed"]
             door_width = max(0.0, float(conn.get("width_m", door_defaults["width_m"])))
             door_height = max(0.0, float(conn.get("height_m", door_defaults["height_m"])))
             door_u = max(0.0, float(conn.get("door_u_w_m2k", DOOR_LEAF_U)))
@@ -4894,6 +5312,13 @@ def validate_config(config, hours=None):
                 "negativa." % (a, b)
             )
 
+        door_u = connection.get("door_u_w_m2k")
+        if door_u not in (None, "") and not 0.0 < float(door_u) <= 10.0:
+            raise ValueError(
+                "La U de la hoja de puerta entre %s y %s debe estar entre 0 y "
+                "10 W/m²K." % (a, b)
+            )
+
         factor = float(
             connection.get("ventilation_transfer_factor", 0.0)
         )
@@ -4988,6 +5413,21 @@ def validate_config(config, hours=None):
 
     if not 0.0 <= float(config.get("surface_latent_mass_fraction", 0.65)) <= 1.0:
         raise ValueError("surface_latent_mass_fraction debe estar entre 0 y 1.")
+
+    # Aire anexo: si está activado, su temperatura debe ser un número realista.
+    # No se exige que sea mayor o menor que el exterior, porque el usuario
+    # puede querer simular un sótano frío o un piso superior caliente.
+    if bool(config.get("adjacent_air_enabled", False)):
+        try:
+            t_adjacent = float(config.get("adjacent_air_temperature"))
+        except (TypeError, ValueError):
+            raise ValueError(
+                "La temperatura del aire anexo debe ser un número en °C."
+            )
+        if not -30.0 <= t_adjacent <= 60.0:
+            raise ValueError(
+                "La temperatura del aire anexo debe estar entre -30 y 60 °C."
+            )
 
     if float(config.get("ventilation_max_ach", 0.0)) < 0:
         raise ValueError(
