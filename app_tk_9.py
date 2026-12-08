@@ -2274,8 +2274,10 @@ class App:
         # BOTONERA
         # ------------------------------------------------------------------
 
-        buttons = ttk.Frame(inner)
-        buttons.pack(fill="x", pady=10, padx=6)
+        # La botonera vive fuera del lienzo desplazable: al bajar por el
+        # formulario sigue a la vista, sin tener que llegar al final.
+        buttons = ttk.Frame(frame)
+        buttons.pack(side="bottom", fill="x", padx=8, pady=6)
 
         ttk.Button(
             buttons,
@@ -2599,9 +2601,10 @@ class App:
             room = rooms[self._current_room_index]
 
             self.room_label_var.set(
-                "%d / %d" % (
+                "%d / %d · %s" % (
                     self._current_room_index + 1,
-                    len(rooms)
+                    len(rooms),
+                    str(room.get("name", "")).strip() or "sin nombre"
                 )
             )
 
