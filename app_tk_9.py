@@ -4,6 +4,7 @@ SIMULADOR HIGROTERMICO SIMPLIFICADO DE VIVIENDA
 Interfaz Tkinter; gráficos Matplotlib opcionales.
 """
 import copy
+import csv
 import hashlib
 import json
 import logging
@@ -21,6 +22,7 @@ from engine_9 import (
     CONFIG_FILE,
     DOOR_DEFAULTS,
     ROOM_FINISH_PRESETS,
+    Room,
     SOLAR_ORIENTATIONS,
     THERMAL_MASS_PRESETS,
     U_VALUE_PRESETS,
@@ -508,6 +510,34 @@ PARAMETER_TIPS = {
         "cálculo por flotabilidad; úsalo cuando conozcas el caudal por otra "
         "vía (medición, fabricante de una rejilla, etc.).",
 
+    # ------------------------------------------------------------------
+    # Perfil horario de la estancia
+    # ------------------------------------------------------------------
+    "hourly_profile":
+        "Perfil de 24 franjas horarias de la estancia. Cada franja puede "
+        "fijar su propia consigna de temperatura, de humedad y la "
+        "disponibilidad de calefacción, deshumidificador y ventilación. Una "
+        "franja vacía hereda el valor de la estancia y, si tampoco existe, el "
+        "global. El equipo tiene que estar instalado además de disponible.",
+
+    "hourly_hour":
+        "Hora de la franja, de 00 a 23. La franja representa la hora "
+        "completa: la 00 va de las 00:00 a las 00:59.",
+
+    "hourly_target_temperature":
+        "Consigna de temperatura de esa hora (°C). Vacío: se usa la consigna "
+        "de la estancia.",
+
+    "hourly_target_rh":
+        "Consigna de humedad relativa de esa hora (%). Vacío: se usa la de la "
+        "estancia. Igual que la consigna general, se interpreta como humedad "
+        "absoluta a la temperatura objetivo.",
+
+    "hourly_available":
+        "Disponibilidad del equipo en esa franja. Desmarcado, el equipo no "
+        "puede actuar aunque esté instalado y la consigna no se cumpla. "
+        "Marcado, puede actuar si hace falta; no obliga a que esté encendido.",
+
 }
 
 # ---------------------------------------------------------------------------
@@ -740,7 +770,7 @@ class App:
         self.root = root
         self.root.title(APP_TITLE)
         self.root.geometry("1100x780")
-        self.root.minsize(700, 600)
+        self.root.minsize(600, 520)
 
         self.cfg = load_config()
         self.last_simulation = None
@@ -799,18 +829,21 @@ class App:
         self.tab_rooms = ttk.Frame(self.nb)
         self.tab_connections = ttk.Frame(self.nb)
         self.tab_weather = ttk.Frame(self.nb)
+        self.tab_model = ttk.Frame(self.nb)
 
         self.nb.add(self.tab_sim, text="Simulación")
         self.nb.add(self.tab_general, text="Configuración general")
         self.nb.add(self.tab_rooms, text="Estancias")
         self.nb.add(self.tab_connections, text="Conexiones")
         self.nb.add(self.tab_weather, text="Perfil exterior")
+        self.nb.add(self.tab_model, text="Datos del modelo")
 
         self._build_sim_tab()
         self._build_general_tab()
         self._build_rooms_tab()
         self._build_connections_tab()
         self._build_weather_tab()
+        self._build_model_tab()
 
     def _ajustar_ventana_windows(self):
         import ctypes
@@ -841,7 +874,7 @@ class App:
         # Ventana amplia pero siempre dentro del área de trabajo. El límite
         # inferior evita que los paneles con muchas columnas se solapen.
         ancho = max(760, min(1100, ancho_disponible - 40))
-        alto = max(620, min(900, alto_disponible - 60))
+        alto = max(520, min(900, alto_disponible - 60))
 
         ancho = min(ancho, ancho_disponible - 40)
         alto = min(alto, alto_disponible - 60)
@@ -990,6 +1023,7 @@ class App:
         self._refresh_rooms()
         self._refresh_connections()
         self._refresh_weather()
+        self._refresh_model_data()
 
     # -----------------------------------------------------------------------
     # PESTAÑA GENERAL
@@ -1043,6 +1077,11 @@ class App:
         canvas.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
 
+        # Contenedor de grupos en rejilla: dos columnas cuando hay ancho
+        # suficiente y una sola en ventanas estrechas o Android.
+        self.general_groups_container = ttk.Frame(inner)
+        self.general_groups_container.pack(fill="both", expand=True)
+        self.general_groups = []
 
         self.general_vars = {}
         self.general_bool_vars = {}
@@ -1059,16 +1098,12 @@ class App:
         def add_group(title, fields):
 
             group = ttk.LabelFrame(
-                inner,
+                self.general_groups_container,
                 text=title
             )
 
-            group.pack(
-                fill="x",
-                expand=True,
-                padx=5,
-                pady=5
-            )
+            self.general_groups.append(group)
+            self._layout_general_groups()
 
             group.grid_columnconfigure(
                 0,
@@ -1430,6 +1465,70 @@ class App:
             pady=12
         )
 
+        self._layout_general_groups()
+        self.general_groups_container.bind(
+            "<Configure>", self._on_general_groups_configure
+        )
+
+    def _general_group_columns(self):
+        """Columnas de la pestaña general según el ancho disponible."""
+
+        try:
+            width = self.general_groups_container.winfo_width()
+        except tk.TclError:
+            width = 0
+
+        if width <= 1:
+            width = int(self.root.winfo_width())
+
+        return 2 if width >= 700 else 1
+
+    def _layout_general_groups(self, columns=None):
+        """
+        Coloca los grupos de configuración general en una o dos columnas.
+
+        La rejilla se recalcula al cambiar el ancho: en pantallas anchas los
+        grupos cortos comparten fila y en pantallas estrechas se apilan.
+        """
+
+        if not getattr(self, "general_groups", None):
+            return
+
+        if columns is None:
+            columns = self._general_group_columns()
+
+        container = self.general_groups_container
+
+        for frame in self.general_groups:
+            frame.grid_forget()
+
+        for column in range(2):
+            container.grid_columnconfigure(column, weight=0)
+
+        for column in range(columns):
+            container.grid_columnconfigure(
+                column, weight=1, uniform="general"
+            )
+
+        for index, frame in enumerate(self.general_groups):
+            frame.grid(
+                row=index // columns,
+                column=index % columns,
+                sticky="nsew",
+                padx=4,
+                pady=4
+            )
+
+        self._general_layout_columns = columns
+
+    def _on_general_groups_configure(self, event=None):
+        """Recoloca los grupos cuando cambia el ancho de la ventana."""
+
+        columns = self._general_group_columns()
+
+        if columns != getattr(self, "_general_layout_columns", None):
+            self._layout_general_groups(columns)
+
     def _on_general_thermal_profile(self, event=None):
         profile = self.general_thermal_profile_var.get()
 
@@ -1745,13 +1844,8 @@ class App:
         # ------------------------- Cerramientos opacos --------------------
         group = self._add_room_group("Cerramientos opacos", wide=False)
 
-        self._add_u_row(
-            group, "wall_u", "U equivalente de muros (W/m²K)", entry_width
-        )
-        self._add_room_field(
-            group, "Orientación del muro",
-            "wall_orientation", str, width=entry_width
-        )
+        # La U de los muros y su orientación ya no viven aquí: cada paño de
+        # fachada las aporta en la tabla "Fachadas: muros y ventanas".
         self._add_room_field(
             group, "Cubierta exterior (m²)", "roof_area", float,
             width=entry_width
@@ -1791,9 +1885,7 @@ class App:
         # ------------------------- Ventanas y renovaciones ----------------
         group = self._add_room_group("Ventanas y renovaciones de aire", wide=False)
 
-        self._add_u_row(
-            group, "window_u", "U de ventanas (W/m²K)", entry_width
-        )
+        # La U de cada hueco se define en la tabla de fachadas.
         self._add_room_field(
             group, "Fracción de apertura (0-1)", "window_open_ratio", float,
             width=entry_width
@@ -2049,7 +2141,10 @@ class App:
             row=2, column=0, columnspan=3, sticky="ew", padx=6, pady=4
         )
 
-        ttk.Label(hourly_edit, text="Hora:").pack(side="left", padx=2)
+        hour_label = ttk.Label(hourly_edit, text="Hora:")
+        hour_label.pack(side="left", padx=2)
+        ToolTip(hour_label, PARAMETER_TIPS["hourly_hour"])
+
         ttk.Combobox(
             hourly_edit,
             textvariable=self.hourly_hour_var,
@@ -2058,25 +2153,41 @@ class App:
             width=4
         ).pack(side="left", padx=3)
 
-        ttk.Label(hourly_edit, text="T (°C):").pack(side="left", padx=2)
+        temp_label = ttk.Label(hourly_edit, text="T (°C):")
+        temp_label.pack(side="left", padx=2)
+        ToolTip(temp_label, PARAMETER_TIPS["hourly_target_temperature"])
+
         ttk.Entry(
             hourly_edit, textvariable=self.hourly_temp_var, width=7
         ).pack(side="left", padx=3)
 
-        ttk.Label(hourly_edit, text="HR (%):").pack(side="left", padx=2)
+        rh_label = ttk.Label(hourly_edit, text="HR (%):")
+        rh_label.pack(side="left", padx=2)
+        ToolTip(rh_label, PARAMETER_TIPS["hourly_target_rh"])
+
         ttk.Entry(
             hourly_edit, textvariable=self.hourly_rh_var, width=7
         ).pack(side="left", padx=3)
 
-        ttk.Checkbutton(
+        heater_check = ttk.Checkbutton(
             hourly_edit, text="Calef.", variable=self.hourly_heater_var
-        ).pack(side="left", padx=3)
-        ttk.Checkbutton(
+        )
+        heater_check.pack(side="left", padx=3)
+        ToolTip(heater_check, PARAMETER_TIPS["hourly_available"])
+
+        dehum_check = ttk.Checkbutton(
             hourly_edit, text="Deshum.", variable=self.hourly_dehum_var
-        ).pack(side="left", padx=3)
-        ttk.Checkbutton(
+        )
+        dehum_check.pack(side="left", padx=3)
+        ToolTip(dehum_check, PARAMETER_TIPS["hourly_available"])
+
+        vent_check = ttk.Checkbutton(
             hourly_edit, text="Ventil.", variable=self.hourly_vent_var
-        ).pack(side="left", padx=3)
+        )
+        vent_check.pack(side="left", padx=3)
+        ToolTip(vent_check, PARAMETER_TIPS["hourly_available"])
+
+        ToolTip(self.hourly_tree, PARAMETER_TIPS["hourly_profile"])
 
         hourly_btn_row = ttk.Frame(hourly_frame)
         hourly_btn_row.grid(
@@ -2100,165 +2211,64 @@ class App:
         ).pack(side="left", padx=3)
 
         # ------------------------------------------------------------------
-        # MUROS EXTERIORES POR FACHADA
+        # FACHADAS: MUROS Y VENTANAS EN UNA SOLA TABLA
+        #
+        # Un paño de fachada es una orientación con su muro y, si la tiene,
+        # su ventana. Antes había dos tablas separadas (muros y ventanas) que
+        # había que casar a mano por orientación; ahora cada columna es un
+        # paño completo y los parámetros van en filas, que es como se lee una
+        # fachada en obra.
+        #
+        # Se admiten hasta tres paños. Una columna con muro y ventana a cero
+        # no cuenta: no genera grupo en el motor.
         # ------------------------------------------------------------------
 
         self.room_wall_groups = []
-        self.room_wall_area_var = tk.StringVar(
-            value="Superficie total de muros exteriores: 0.00 m²"
-        )
-
-        wall_frame = self._add_room_group(
-            "Muros exteriores por fachada", wide=True
-        )
-
-        ttk.Label(wall_frame, textvariable=self.room_wall_area_var).grid(
-            row=0, column=0, columnspan=3, sticky="w", padx=6, pady=(4, 2)
-        )
-
-        wall_cols = ("orientation", "area", "u")
-        self.wall_groups_tree = ttk.Treeview(
-            wall_frame, columns=wall_cols, show="headings", height=4
-        )
-        for col, heading, width in [
-            ("orientation", "Orientación", 105),
-            ("area", "Superficie (m²)", 115),
-            ("u", "U (W/m²K)", 95)
-        ]:
-            self.wall_groups_tree.heading(col, text=heading)
-            self.wall_groups_tree.column(
-                col, width=width, anchor="center", stretch=True
-            )
-        self.wall_groups_tree.grid(
-            row=1, column=0, columnspan=3, sticky="ew", padx=6, pady=4
-        )
-        self.wall_groups_tree.bind(
-            "<<TreeviewSelect>>", self._on_wall_group_selected
-        )
-
-        self.wg_wall_orient_var = tk.StringVar(value="AVERAGE")
-        self.wg_wall_area_var = tk.StringVar(value="10.0")
-        self.wg_wall_u_var = tk.StringVar(value="1.1")
-
-        wall_edit_row = ttk.Frame(wall_frame)
-        wall_edit_row.grid(
-            row=2, column=0, columnspan=3, sticky="ew", padx=6, pady=4
-        )
-        ttk.Label(wall_edit_row, text="Orientación:").pack(side="left", padx=2)
-        ttk.Combobox(
-            wall_edit_row, textvariable=self.wg_wall_orient_var,
-            values=("N", "NE", "E", "SE", "S", "SO", "O", "NO", "AVERAGE"),
-            state="readonly", width=10
-        ).pack(side="left", padx=3)
-        ttk.Label(wall_edit_row, text="m²:").pack(side="left", padx=2)
-        ttk.Entry(
-            wall_edit_row, textvariable=self.wg_wall_area_var, width=8
-        ).pack(side="left", padx=3)
-        ttk.Label(wall_edit_row, text="U:").pack(side="left", padx=2)
-        ttk.Entry(
-            wall_edit_row, textvariable=self.wg_wall_u_var, width=8
-        ).pack(side="left", padx=3)
-
-        wall_btn_row = ttk.Frame(wall_frame)
-        wall_btn_row.grid(
-            row=3, column=0, columnspan=3, sticky="ew", padx=6, pady=(2, 6)
-        )
-        ttk.Button(
-            wall_btn_row, text="Añadir paño", command=self._add_wall_group
-        ).pack(side="left", padx=3)
-        ttk.Button(
-            wall_btn_row, text="Actualizar seleccionado",
-            command=self._update_wall_group
-        ).pack(side="left", padx=3)
-        ttk.Button(
-            wall_btn_row, text="Eliminar seleccionado",
-            command=self._delete_wall_group
-        ).pack(side="left", padx=3)
-
-        # ------------------------------------------------------------------
-        # VENTANAS POR ORIENTACIÓN
-        # ------------------------------------------------------------------
-
         self.room_window_groups = []
-        self.room_window_area_var = tk.StringVar(
-            value="Superficie total de huecos: 0.00 m²"
-        )
+        self.facade_panels = []
+        self.room_facade_summary_var = tk.StringVar(value="")
 
-        window_frame = self._add_room_group(
-            "Ventanas por orientación", wide=True
+        facade_frame = self._add_room_group(
+            "Fachadas: muros y ventanas", wide=True
         )
 
         ttk.Label(
-            window_frame, textvariable=self.room_window_area_var
-        ).grid(row=0, column=0, columnspan=4, sticky="w", padx=6, pady=(4, 2))
-
-        win_cols = ("orientation", "area", "g", "shade")
-        self.win_groups_tree = ttk.Treeview(
-            window_frame, columns=win_cols, show="headings", height=4
-        )
-        for col_w, title_w, width_w in [
-            ("orientation", "Orientación", 105),
-            ("area", "Superficie (m²)", 115),
-            ("g", "Factor g", 90),
-            ("shade", "Sombra", 90)
-        ]:
-            self.win_groups_tree.heading(col_w, text=title_w)
-            self.win_groups_tree.column(
-                col_w, width=width_w, anchor="center", stretch=True
-            )
-
-        self.win_groups_tree.grid(
-            row=1, column=0, columnspan=4, sticky="ew", padx=6, pady=4
-        )
-        self.win_groups_tree.bind(
-            "<<TreeviewSelect>>", self._on_win_group_selected
+            facade_frame,
+            textvariable=self.room_facade_summary_var,
+            justify="left",
+            wraplength=640
+        ).grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=6, pady=(4, 2)
         )
 
-        self.wg_orient_var = tk.StringVar(value="S")
-        self.wg_area_var = tk.StringVar(value="1.5")
-        self.wg_g_var = tk.StringVar(value="0.55")
-        self.wg_shade_var = tk.StringVar(value="1.0")
-
-        win_edit_row = ttk.Frame(window_frame)
-        win_edit_row.grid(
-            row=2, column=0, columnspan=4, sticky="ew", padx=6, pady=4
-        )
-        ttk.Label(win_edit_row, text="Orientación:").pack(side="left", padx=2)
-        ttk.Combobox(
-            win_edit_row,
-            textvariable=self.wg_orient_var,
-            values=("N", "NE", "E", "SE", "S", "SO", "O", "NO", "AVERAGE"),
-            state="readonly",
-            width=9
-        ).pack(side="left", padx=3)
-        ttk.Label(win_edit_row, text="m²:").pack(side="left", padx=2)
-        ttk.Entry(win_edit_row, textvariable=self.wg_area_var, width=7).pack(
-            side="left", padx=3
-        )
-        ttk.Label(win_edit_row, text="g:").pack(side="left", padx=2)
-        ttk.Entry(win_edit_row, textvariable=self.wg_g_var, width=6).pack(
-            side="left", padx=3
-        )
-        ttk.Label(win_edit_row, text="Sombra:").pack(side="left", padx=2)
-        ttk.Entry(win_edit_row, textvariable=self.wg_shade_var, width=6).pack(
-            side="left", padx=3
+        self.facade_matrix_frame = ttk.Frame(facade_frame)
+        self.facade_matrix_frame.grid(
+            row=1, column=0, columnspan=2, sticky="ew", padx=6, pady=4
         )
 
-        win_btn_row = ttk.Frame(window_frame)
-        win_btn_row.grid(
-            row=3, column=0, columnspan=4, sticky="ew", padx=6, pady=(2, 6)
+        facade_btn_row = ttk.Frame(facade_frame)
+        facade_btn_row.grid(
+            row=2, column=0, columnspan=2, sticky="ew", padx=6, pady=(2, 6)
         )
-        ttk.Button(
-            win_btn_row, text="Añadir grupo", command=self._add_win_group
-        ).pack(side="left", padx=3)
-        ttk.Button(
-            win_btn_row, text="Actualizar seleccionado",
-            command=self._update_win_group
-        ).pack(side="left", padx=3)
-        ttk.Button(
-            win_btn_row, text="Eliminar seleccionado",
-            command=self._delete_win_group
-        ).pack(side="left", padx=3)
+
+        self.facade_add_btn = ttk.Button(
+            facade_btn_row, text="Añadir paño", command=self._add_facade_panel
+        )
+        self.facade_add_btn.pack(side="left", padx=3)
+
+        self.facade_remove_btn = ttk.Button(
+            facade_btn_row, text="Quitar último paño",
+            command=self._remove_facade_panel
+        )
+        self.facade_remove_btn.pack(side="left", padx=3)
+
+        ttk.Label(
+            facade_btn_row,
+            text="Máximo 3 paños. Deja a cero el muro o la ventana que no "
+                 "exista en ese paño.",
+            wraplength=420,
+            justify="left"
+        ).pack(side="left", padx=8)
 
         # ------------------------------------------------------------------
         # BOTONERA
@@ -2301,7 +2311,8 @@ class App:
         """Crea un grupo (LabelFrame) y lo registra para la colocación."""
 
         group = ttk.LabelFrame(self._room_groups_container, text=title)
-        group.grid_columnconfigure(1, weight=1)
+        group.grid_columnconfigure(0, weight=1)
+        group.grid_columnconfigure(1, weight=0)
         self._room_groups.append((group, bool(wide)))
         return group
 
@@ -2325,7 +2336,9 @@ class App:
 
         row = self._next_room_row(group)
 
-        label_widget = ttk.Label(group, text=label)
+        label_widget = ttk.Label(
+            group, text=label, justify="left", wraplength=190
+        )
         label_widget.grid(row=row, column=0, sticky="w", padx=6, pady=2)
 
         tip = PARAMETER_TIPS.get(key)
@@ -2347,7 +2360,9 @@ class App:
 
         row = self._next_room_row(group)
 
-        label_widget = ttk.Label(group, text=label)
+        label_widget = ttk.Label(
+            group, text=label, justify="left", wraplength=190
+        )
         label_widget.grid(row=row, column=0, sticky="w", padx=6, pady=2)
 
         if tooltip:
@@ -2362,7 +2377,9 @@ class App:
 
         row = self._next_room_row(group)
 
-        label_widget = ttk.Label(group, text=label)
+        label_widget = ttk.Label(
+            group, text=label, justify="left", wraplength=190
+        )
         label_widget.grid(row=row, column=0, sticky="w", padx=6, pady=2)
 
         if tooltip:
@@ -2397,7 +2414,9 @@ class App:
 
         row = self._next_room_row(group)
 
-        label_widget = ttk.Label(group, text=label)
+        label_widget = ttk.Label(
+            group, text=label, justify="left", wraplength=190
+        )
         label_widget.grid(row=row, column=0, sticky="w", padx=6, pady=2)
 
         text = (
@@ -2507,7 +2526,7 @@ class App:
         if width <= 1:
             width = int(self.root.winfo_width())
 
-        return 2 if width >= 900 else 1
+        return 2 if width >= 520 else 1
 
     def _on_room_groups_configure(self, event=None):
         """Recoloca los grupos cuando cambia el ancho de la ventana."""
@@ -2519,7 +2538,7 @@ class App:
         elif getattr(self, "_is_mobile", False):
             columns = 1
         else:
-            columns = 2 if width >= 900 else 1
+            columns = 2 if width >= 520 else 1
 
         if columns != getattr(self, "_room_layout_columns", None):
             self._layout_room_groups(columns)
@@ -2616,7 +2635,15 @@ class App:
 
                 if key == "floor_ground_u":
                     raw_value = room.get("floor_ground_u")
-                    value = float(room.get("floor_u", 1.0) if raw_value in (None, "") else raw_value)
+                    if raw_value in (None, ""):
+                        # Vacío significa heredar la U del suelo expuesto.
+                        # Se muestra vacío, no el número heredado, para que
+                        # guardar la estancia no convierta la herencia en un
+                        # valor fijo sin que el usuario lo haya decidido.
+                        var.set("")
+                        self.room_u_profile_vars[key].set("Personalizado")
+                        continue
+                    value = float(raw_value)
                 else:
                     value = float(room.get(key, 1.0))
 
@@ -2660,55 +2687,8 @@ class App:
                 finish_profile = "Personalizado"
             self.room_finish_profile_var.set(finish_profile)
 
-            # Paños de muro exterior. Los JSON antiguos se convierten en
-            # un único paño con la orientación predominante de la estancia.
-            self.room_wall_groups = copy.deepcopy(room.get("wall_groups") or [])
-            if not self.room_wall_groups and float(room.get("wall_area", 0.0)) > 0.0:
-                self.room_wall_groups = [{
-                    "orientation": room.get("wall_orientation", "AVERAGE"),
-                    "area_m2": float(room.get("wall_area", 0.0)),
-                    "u_value": float(room.get("wall_u", 1.1))
-                }]
-            self._refresh_wall_groups_tree()
-
-            # Grupos de ventanas.
-            self.room_window_groups = copy.deepcopy(
-                room.get("window_groups") or []
-            )
-
-            # Compatibilidad con JSON antiguos.
-            if (
-                not self.room_window_groups
-                and float(room.get("window_area", 0.0)) > 0.0
-            ):
-
-                self.room_window_groups = [
-                    {
-                        "orientation": "AVERAGE",
-                        "area_m2": float(room["window_area"]),
-                        "g_factor": float(
-                            self.cfg.get("solar_factor", 0.55)
-                        ),
-                        "shade_factor": float(
-                            self.cfg.get(
-                                "solar_shading_factor",
-                                1.0
-                            )
-                        )
-                    }
-                ]
-
-            self._refresh_win_groups_tree()
-
-            total_area = sum(
-                float(group.get("area_m2", 0.0))
-                for group in self.room_window_groups
-            )
-
-            self.room_window_area_var.set(
-                "Superficie total de huecos: %.2f m²"
-                % total_area
-            )
+            # Fachadas: muros y ventanas se cargan en una sola matriz.
+            self._load_facade_matrix(room)
 
             profile = room.get("hourly_profile") or {}
             slots = profile.get("slots") if isinstance(profile, dict) else None
@@ -2904,146 +2884,274 @@ class App:
             finally:
                 self._suspend_invalidation = previous
 
-    def _refresh_wall_groups_tree(self):
-        if not hasattr(self, "wall_groups_tree"):
-            return
-        for item in self.wall_groups_tree.get_children():
-            self.wall_groups_tree.delete(item)
-        for idx, group in enumerate(self.room_wall_groups):
-            self.wall_groups_tree.insert(
-                "", "end", iid=str(idx),
-                values=(
-                    group.get("orientation", "AVERAGE"),
-                    group.get("area_m2", 0.0),
-                    group.get("u_value", 0.0)
-                )
-            )
-        total_area = sum(float(g.get("area_m2", 0.0)) for g in self.room_wall_groups)
-        self.room_wall_area_var.set(
-            "Superficie total de muros exteriores: %.2f m²" % total_area
-        )
-        self._sync_wall_u_field()
+    # -----------------------------------------------------------------------
+    # MATRIZ DE FACHADAS (PAÑOS EN COLUMNAS, PARÁMETROS EN FILAS)
+    # -----------------------------------------------------------------------
 
-    def _on_wall_group_selected(self, event=None):
-        selection = self.wall_groups_tree.selection()
-        if not selection:
-            return
-        group = self.room_wall_groups[int(selection[0])]
-        self.wg_wall_orient_var.set(str(group.get("orientation", "AVERAGE")))
-        self.wg_wall_area_var.set(str(group.get("area_m2", 0.0)))
-        self.wg_wall_u_var.set(str(group.get("u_value", 1.1)))
+    FACADE_MAX_PANELS = 3
 
-    def _parse_wall_group_inputs(self):
-        orientation = self.wg_wall_orient_var.get().strip().upper() or "AVERAGE"
-        area = self._to_float(self.wg_wall_area_var.get())
-        u_value = self._to_float(self.wg_wall_u_var.get())
-        valid_orientations = set(SOLAR_ORIENTATIONS) | {"AVERAGE"}
-        if orientation not in valid_orientations:
-            raise ValueError("La orientación del muro no es válida.")
-        if area <= 0.0:
-            raise ValueError("La superficie del paño debe ser positiva.")
-        if u_value < 0.0:
-            raise ValueError("La transmitancia del paño no puede ser negativa.")
-        return {"orientation": orientation, "area_m2": area, "u_value": u_value}
+    FACADE_ROWS = (
+        ("orientation", "Orientación", "combo", "wall_orientation"),
+        ("wall_area", "Muro (m²)", "entry", "wall_area"),
+        ("wall_u", "U del muro (W/m²K)", "entry", "wall_u"),
+        ("win_area", "Ventana (m²)", "entry", "window_area"),
+        ("win_u", "U de la ventana (W/m²K)", "entry", "window_u"),
+        ("g", "Factor solar g (-)", "entry", "solar_factor"),
+        ("shade", "Sombreado (-)", "entry", "solar_shading_factor"),
+    )
 
-    def _add_wall_group(self):
-        try:
-            self.room_wall_groups.append(self._parse_wall_group_inputs())
-            self._refresh_wall_groups_tree()
-            self._invalidate_simulation()
-        except Exception as exc:
-            messagebox.showerror("Muros exteriores", str(exc))
+    def _new_facade_panel(self, wall=None, window=None):
+        """
+        Crea las variables de un paño a partir de un grupo de muro y otro de
+        ventana. Los valores que faltan toman los agregados de la estancia.
+        """
 
-    def _update_wall_group(self):
-        selection = self.wall_groups_tree.selection()
-        if not selection:
-            messagebox.showwarning("Muros exteriores", "Selecciona primero un paño.")
-            return
-        try:
-            self.room_wall_groups[int(selection[0])] = self._parse_wall_group_inputs()
-            self._refresh_wall_groups_tree()
-            self._invalidate_simulation()
-        except Exception as exc:
-            messagebox.showerror("Muros exteriores", str(exc))
+        wall = wall or {}
+        window = window or {}
 
-    def _delete_wall_group(self):
-        selection = self.wall_groups_tree.selection()
-        if not selection:
-            return
-        del self.room_wall_groups[int(selection[0])]
-        self._refresh_wall_groups_tree()
-        self._invalidate_simulation()
+        orientation = wall.get("orientation") or window.get("orientation") or "S"
 
-    def _refresh_win_groups_tree(self):
-        if not hasattr(self, "win_groups_tree"):
-            return
-        for item in self.win_groups_tree.get_children():
-            self.win_groups_tree.delete(item)
-        for idx, g in enumerate(self.room_window_groups):
-            orient_lbl = "Media (todas)" if g.get("orientation") == "AVERAGE" else g.get("orientation", "S")
-            self.win_groups_tree.insert(
-                "", "end", iid=str(idx),
-                values=(orient_lbl, g["area_m2"], g["g_factor"], g["shade_factor"])
-            )
-        total_area = sum(float(g.get("area_m2", 0.0)) for g in self.room_window_groups)
-        self.room_window_area_var.set("Superficie total de huecos: %.2f m²" % total_area)
+        wall_u = wall.get("u_value")
+        if wall_u in (None, ""):
+            wall_u = self.cfg.get("wall_u", 1.1)
 
-    def _on_win_group_selected(self, event=None):
-        sel = self.win_groups_tree.selection()
-        if not sel:
-            return
-        idx = int(sel[0])
-        g = self.room_window_groups[idx]
-        orient_val = "Media (todas)" if g.get("orientation") == "AVERAGE" else str(g.get("orientation", "S"))
-        self.wg_orient_var.set(orient_val)
-        self.wg_area_var.set(str(g.get("area_m2", 0.0)))
-        self.wg_g_var.set(str(g.get("g_factor", 0.55)))
-        self.wg_shade_var.set(str(g.get("shade_factor", 1.0)))
+        win_u = self.cfg.get("window_u", 2.4)
 
-    def _parse_wg_inputs(self):
-        area = self._to_float(self.wg_area_var.get())
-        g_val = self._to_float(self.wg_g_var.get())
-        shade = self._to_float(self.wg_shade_var.get())
-        if area <= 0:
-            raise ValueError("La superficie del hueco debe ser positiva.")
-        if not (0.0 <= g_val <= 1.0 and 0.0 <= shade <= 1.0):
-            raise ValueError("Los factores g y sombra deben estar entre 0 y 1.")
-        orient_raw = self.wg_orient_var.get()
-        orient_code = "AVERAGE" if orient_raw == "Media (todas)" else orient_raw
         return {
-            "orientation": orient_code,
-            "area_m2": area,
-            "g_factor": g_val,
-            "shade_factor": shade
+            "orientation": tk.StringVar(value=str(orientation).upper()),
+            "wall_area": tk.StringVar(value=str(wall.get("area_m2", 0.0))),
+            "wall_u": tk.StringVar(value=str(wall_u if wall_u not in (None, "") else 1.1)),
+            "win_area": tk.StringVar(value=str(window.get("area_m2", 0.0))),
+            "win_u": tk.StringVar(value=str(win_u)),
+            "g": tk.StringVar(value=str(window.get("g_factor", 0.55))),
+            "shade": tk.StringVar(value=str(window.get("shade_factor", 1.0))),
         }
 
-    def _add_win_group(self):
-        try:
-            self.room_window_groups.append(self._parse_wg_inputs())
-            self._refresh_win_groups_tree()
-            self._invalidate_simulation()
-        except Exception as exc:
-            messagebox.showerror("Grupos de ventanas", str(exc))
+    def _load_facade_matrix(self, room):
+        """
+        Rellena la matriz de fachadas desde la estancia.
 
-    def _update_win_group(self):
-        sel = self.win_groups_tree.selection()
-        if not sel:
-            messagebox.showwarning("Ventanas", "Selecciona primero un grupo de ventanas en la lista.")
-            return
-        try:
-            self.room_window_groups[int(sel[0])] = self._parse_wg_inputs()
-            self._refresh_win_groups_tree()
-            self._invalidate_simulation()
-        except Exception as exc:
-            messagebox.showerror("Grupos de ventanas", str(exc))
+        Los JSON antiguos sin grupos se convierten en un único paño con los
+        totales wall_area/window_area y la orientación predominante. Muros y
+        ventanas se emparejan por orden; si una estancia tiene más muros que
+        ventanas (o al revés), las columnas sobrantes quedan con el otro
+        campo a cero.
+        """
 
-    def _delete_win_group(self):
-        sel = self.win_groups_tree.selection()
-        if not sel:
+        walls = copy.deepcopy(room.get("wall_groups") or [])
+        if not walls and float(room.get("wall_area", 0.0) or 0.0) > 0.0:
+            walls = [{
+                "orientation": room.get("wall_orientation", "AVERAGE"),
+                "area_m2": float(room.get("wall_area", 0.0)),
+                "u_value": float(room.get("wall_u", 1.1) or 1.1)
+            }]
+
+        windows = copy.deepcopy(room.get("window_groups") or [])
+        if not windows and float(room.get("window_area", 0.0) or 0.0) > 0.0:
+            windows = [{
+                "orientation": room.get("wall_orientation", "AVERAGE"),
+                "area_m2": float(room.get("window_area", 0.0)),
+                "g_factor": float(self.cfg.get("solar_factor", 0.55)),
+                "shade_factor": float(self.cfg.get("solar_shading_factor", 1.0))
+            }]
+
+        self.room_wall_groups = walls
+        self.room_window_groups = windows
+
+        count = max(1, min(self.FACADE_MAX_PANELS, max(len(walls), len(windows))))
+
+        self.facade_panels = []
+
+        for index in range(count):
+            wall = walls[index] if index < len(walls) else None
+            window = windows[index] if index < len(windows) else None
+            self.facade_panels.append(self._new_facade_panel(wall, window))
+
+        self._rebuild_facade_matrix()
+        self._update_facade_summary()
+
+    def _rebuild_facade_matrix(self):
+        """Dibuja la matriz de fachadas con los paños actuales."""
+
+        if not hasattr(self, "facade_matrix_frame"):
             return
-        del self.room_window_groups[int(sel[0])]
-        self._refresh_win_groups_tree()
+
+        for child in self.facade_matrix_frame.winfo_children():
+            child.destroy()
+
+        columns = len(self.facade_panels)
+
+        self.facade_matrix_frame.grid_columnconfigure(0, weight=0)
+        for column in range(1, columns + 1):
+            self.facade_matrix_frame.grid_columnconfigure(column, weight=1, uniform="fachada")
+
+        ttk.Label(
+            self.facade_matrix_frame, text="Parámetro",
+            font=("Segoe UI", 8, "bold")
+        ).grid(row=0, column=0, sticky="w", padx=4, pady=3)
+
+        for index in range(columns):
+            ttk.Label(
+                self.facade_matrix_frame,
+                text="Paño %d" % (index + 1),
+                font=("Segoe UI", 8, "bold")
+            ).grid(row=0, column=index + 1, sticky="w", padx=4, pady=3)
+
+        for row, (key, label, kind, tip_key) in enumerate(self.FACADE_ROWS, start=1):
+
+            label_widget = ttk.Label(
+                self.facade_matrix_frame, text=label, justify="left",
+                wraplength=150
+            )
+            label_widget.grid(row=row, column=0, sticky="w", padx=4, pady=2)
+
+            tip = PARAMETER_TIPS.get(tip_key)
+            if tip:
+                ToolTip(label_widget, tip)
+
+            for index, panel in enumerate(self.facade_panels):
+
+                var = panel[key]
+
+                if kind == "combo":
+                    widget = ttk.Combobox(
+                        self.facade_matrix_frame,
+                        textvariable=var,
+                        values=("N", "NE", "E", "SE", "S", "SO", "O", "NO", "AVERAGE"),
+                        state="readonly",
+                        width=9
+                    )
+                else:
+                    widget = ttk.Entry(
+                        self.facade_matrix_frame, textvariable=var, width=10
+                    )
+
+                widget.grid(row=row, column=index + 1, sticky="ew", padx=4, pady=2)
+
+        self._update_facade_buttons()
+
+    def _update_facade_buttons(self):
+        """Activa o desactiva los botones según el número de paños."""
+
+        count = len(getattr(self, "facade_panels", []))
+
+        try:
+            self.facade_add_btn.configure(
+                state="normal" if count < self.FACADE_MAX_PANELS else "disabled"
+            )
+            self.facade_remove_btn.configure(
+                state="normal" if count > 1 else "disabled"
+            )
+        except tk.TclError:
+            pass
+
+    def _add_facade_panel(self):
+        if len(self.facade_panels) >= self.FACADE_MAX_PANELS:
+            return
+        self.facade_panels.append(self._new_facade_panel())
+        self._rebuild_facade_matrix()
+        self._update_facade_summary()
         self._invalidate_simulation()
+
+    def _remove_facade_panel(self):
+        if len(self.facade_panels) <= 1:
+            return
+        self.facade_panels.pop()
+        self._rebuild_facade_matrix()
+        self._update_facade_summary()
+        self._invalidate_simulation()
+
+    def _commit_facade_matrix(self):
+        """
+        Convierte la matriz en las listas wall_groups y window_groups.
+
+        Solo se crea grupo para un paño cuando su superficie es positiva. La
+        orientación se valida contra las que entiende el motor solar. La U de
+        un muro o de una ventana puede ser cero si ese cerramiento no existe.
+        """
+
+        valid = set(SOLAR_ORIENTATIONS) | {"AVERAGE", "MEDIA", "DESCONOCIDA"}
+
+        walls = []
+        windows = []
+
+        for index, panel in enumerate(self.facade_panels, start=1):
+
+            orientation = panel["orientation"].get().strip().upper() or "AVERAGE"
+
+            if orientation not in valid:
+                raise ValueError(
+                    "La orientación del paño %d no es válida." % index
+                )
+
+            wall_area = self._to_float(panel["wall_area"].get() or "0")
+            wall_u = self._to_float(panel["wall_u"].get() or "0")
+            win_area = self._to_float(panel["win_area"].get() or "0")
+            win_u = self._to_float(panel["win_u"].get() or "0")
+            g_factor = self._to_float(panel["g"].get() or "0")
+            shade = self._to_float(panel["shade"].get() or "1")
+
+            if min(wall_area, wall_u, win_area, win_u, g_factor, shade) < 0:
+                raise ValueError(
+                    "El paño %d tiene valores negativos." % index
+                )
+
+            if not 0.0 <= g_factor <= 1.0:
+                raise ValueError(
+                    "El factor solar del paño %d debe estar entre 0 y 1." % index
+                )
+
+            if not 0.0 <= shade <= 1.0:
+                raise ValueError(
+                    "El sombreado del paño %d debe estar entre 0 y 1." % index
+                )
+
+            if wall_area > 0.0:
+                walls.append({
+                    "orientation": orientation,
+                    "area_m2": wall_area,
+                    "u_value": wall_u
+                })
+
+            if win_area > 0.0:
+                windows.append({
+                    "orientation": orientation,
+                    "area_m2": win_area,
+                    "g_factor": g_factor,
+                    "shade_factor": shade
+                })
+
+        self.room_wall_groups = walls
+        self.room_window_groups = windows
+
+        self._update_facade_summary()
+
+    def _update_facade_summary(self):
+        """Resume superficies y U medias de la matriz en una línea."""
+
+        wall_area = 0.0
+        wall_ua = 0.0
+        win_area = 0.0
+
+        for panel in getattr(self, "facade_panels", []):
+            try:
+                area = self._to_float(panel["wall_area"].get() or "0")
+                u_value = self._to_float(panel["wall_u"].get() or "0")
+                area_win = self._to_float(panel["win_area"].get() or "0")
+            except ValueError:
+                continue
+            wall_area += max(0.0, area)
+            wall_ua += max(0.0, area) * max(0.0, u_value)
+            win_area += max(0.0, area_win)
+
+        wall_u = (wall_ua / wall_area) if wall_area > 0.0 else 0.0
+
+        self.room_facade_summary_var.set(
+            "Muros: %.2f m² (U media %.2f W/m²K) · Huecos: %.2f m²"
+            % (wall_area, wall_u, win_area)
+        )
+
+        self._sync_wall_u_field()
 
     def _collect_room_form(self):
         """
@@ -3106,8 +3214,17 @@ class App:
             # Transmitancias U.
             for key, var in self.room_u_vars.items():
 
+                raw_u = var.get().strip()
+
+                if key == "floor_ground_u" and not raw_u:
+                    # Vacío: el motor hereda la U del suelo expuesto. Se
+                    # guarda None, no el número que se mostraba.
+                    data[key] = None
+                    data[key + "_profile"] = "Personalizado"
+                    continue
+
                 data[key] = self._to_float(
-                    var.get()
+                    raw_u
                 )
 
                 profile = self.room_u_profile_vars[key].get()
@@ -3132,7 +3249,6 @@ class App:
 
             data["butane_flued"] = bool(self.room_butane_flued_var.get())
             data["floor_against_ground"] = bool(self.room_floor_ground_var.get())
-            data["wall_orientation"] = str(data.get("wall_orientation", "AVERAGE")).strip().upper() or "AVERAGE"
 
             # Disponibilidad de equipos.
             data["heater_enabled"] = bool(
@@ -3147,9 +3263,11 @@ class App:
                 "slots": copy.deepcopy(self.room_hourly_profile)
             }
 
-            # Grupos de muros: el motor calcula cada paño con su propia
-            # orientación y transmitancia. wall_area/wall_u se mantienen
-            # como valores agregados para compatibilidad con JSON anteriores.
+            # La tabla de fachadas es la única fuente de verdad de muros y
+            # ventanas. Se consolida aquí y de ella salen los grupos y los
+            # agregados que el motor usa como respaldo.
+            self._commit_facade_matrix()
+
             data["wall_groups"] = copy.deepcopy(self.room_wall_groups)
             total_wall_area = sum(float(g.get("area_m2", 0.0)) for g in data["wall_groups"])
             data["wall_area"] = total_wall_area
@@ -3159,11 +3277,18 @@ class App:
                     for g in data["wall_groups"]
                 ) / total_wall_area
 
-                # Si se ha editado la U equivalente en el formulario, se
-                # reparte entre los paños conservando su superficie.
-                target_u = self._to_float(self.room_u_vars["wall_u"].get())
+                # Si quedara un campo de U equivalente editable, se reparte
+                # entre los paños conservando sus superficies. Con la tabla
+                # de fachadas ese campo ya no se muestra; el respaldo sigue
+                # aquí para configuraciones antiguas.
+                target_u = None
+                if "wall_u" in self.room_u_vars:
+                    try:
+                        target_u = self._to_float(self.room_u_vars["wall_u"].get())
+                    except ValueError:
+                        target_u = None
 
-                if abs(target_u - aggregate_u) > 1e-6:
+                if target_u is not None and abs(target_u - aggregate_u) > 1e-6:
                     set_wall_u_equivalent(data, target_u)
                     total_wall_area = sum(
                         float(g.get("area_m2", 0.0))
@@ -3184,6 +3309,22 @@ class App:
             data["window_area"] = sum(
                 float(group.get("area_m2", 0.0))
                 for group in data["window_groups"]
+            )
+
+            if data["window_area"] > 0.0:
+                data["window_u"] = sum(
+                    float(group.get("area_m2", 0.0))
+                    * float(group.get("u_value", 2.4) or 2.4)
+                    for group in data["window_groups"]
+                ) / data["window_area"]
+
+            orientations = {
+                str(group.get("orientation", "AVERAGE")).upper()
+                for group in data["wall_groups"]
+            }
+
+            data["wall_orientation"] = (
+                orientations.pop() if len(orientations) == 1 else "AVERAGE"
             )
 
             # Tipo de calefacción.
@@ -3282,7 +3423,8 @@ class App:
 
             for key in non_negative:
 
-                if data.get(key, 0) < 0:
+                value = data.get(key)
+                if value is not None and value < 0:
                     raise ValueError(
                         "%s no puede ser negativo." % key
                     )
@@ -3317,6 +3459,12 @@ class App:
 
             return data
 
+        except ValueError:
+            # Los errores de validación se propagan: quien llama decide si
+            # los muestra en un diálogo. Así el colector también sirve para
+            # pruebas y para exportar la configuración sin abrir ventanas.
+            raise
+
         except Exception as exc:
 
             messagebox.showerror(
@@ -3329,7 +3477,12 @@ class App:
 
     def _commit_room_form(self):
         """Valida y guarda el formulario en la estancia actual."""
-        data = self._collect_room_form()
+
+        try:
+            data = self._collect_room_form()
+        except ValueError as exc:
+            messagebox.showerror("Datos de estancia", str(exc))
+            return False
 
         if data is None:
             return False
@@ -4198,6 +4351,455 @@ class App:
                     else fields["wind_direction_deg"]
                 )
             )
+
+    # -----------------------------------------------------------------------
+    # PESTAÑA DE DATOS DEL MODELO
+    # -----------------------------------------------------------------------
+
+    def _build_model_tab(self):
+        """
+        Auditoría de los datos que el motor va a usar.
+
+        La pestaña no edita nada: muestra, con los valores ya resueltos, todo
+        lo que entra en el cálculo. Sirve para tres cosas:
+
+          - comprobar que la interfaz y el motor hablan de los mismos números;
+          - ver de un vistazo qué parámetros son propios de la estancia y
+            cuáles heredan el valor global;
+          - comparar dos versiones o dos configuraciones exportando la tabla.
+
+        La tabla por estancia tiene los parámetros en filas y una columna por
+        estancia. Los valores derivados (UA de cada cerramiento, UA total,
+        volumen, capacidad) se calculan con las mismas funciones del motor, de
+        modo que no pueden discrepar de los resultados.
+        """
+
+        frame = self.tab_model
+
+        bar = ttk.Frame(frame)
+        bar.pack(fill="x", padx=8, pady=(8, 4))
+
+        ttk.Label(
+            bar,
+            text="Valores resueltos que entran en el cálculo. Nada de esta "
+                 "pestaña se edita: los cambios se hacen en las pestañas "
+                 "correspondientes."
+        ).pack(side="left")
+
+        ttk.Button(
+            bar, text="Actualizar", command=self._refresh_model_data
+        ).pack(side="right", padx=4)
+
+        ttk.Button(
+            bar, text="Exportar tabla (CSV)",
+            command=self._export_model_table
+        ).pack(side="right", padx=4)
+
+        ttk.Button(
+            bar, text="Exportar configuración efectiva (JSON)",
+            command=self._export_effective_config
+        ).pack(side="right", padx=4)
+
+        # ------------------------- Parámetros globales -------------------
+        global_group = ttk.LabelFrame(frame, text="Parámetros globales")
+        global_group.pack(fill="x", padx=8, pady=4)
+
+        self.model_global_tree = ttk.Treeview(
+            global_group,
+            columns=("param", "valor", "unidad"),
+            show="headings",
+            height=9
+        )
+
+        for column, title, width in (
+            ("param", "Parámetro", 320),
+            ("valor", "Valor", 130),
+            ("unidad", "Unidad", 90)
+        ):
+            self.model_global_tree.heading(column, text=title)
+            self.model_global_tree.column(
+                column, width=width, anchor="w", stretch=(column == "param")
+            )
+
+        global_scroll = ttk.Scrollbar(
+            global_group, orient="vertical",
+            command=self.model_global_tree.yview
+        )
+        self.model_global_tree.configure(yscrollcommand=global_scroll.set)
+
+        self.model_global_tree.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
+        global_scroll.pack(side="right", fill="y", pady=6)
+
+        # ------------------------- Tabla por estancia --------------------
+        room_group = ttk.LabelFrame(frame, text="Por estancia")
+        room_group.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+
+        self.model_room_tree = ttk.Treeview(room_group, show="headings")
+
+        room_scroll_y = ttk.Scrollbar(
+            room_group, orient="vertical", command=self.model_room_tree.yview
+        )
+        room_scroll_x = ttk.Scrollbar(
+            room_group, orient="horizontal", command=self.model_room_tree.xview
+        )
+
+        self.model_room_tree.configure(
+            yscrollcommand=room_scroll_y.set,
+            xscrollcommand=room_scroll_x.set
+        )
+
+        self.model_room_tree.grid(row=0, column=0, sticky="nsew", padx=(6, 0), pady=(6, 0))
+        room_scroll_y.grid(row=0, column=1, sticky="ns", pady=(6, 0))
+        room_scroll_x.grid(row=1, column=0, sticky="ew", padx=(6, 0), pady=(0, 6))
+
+        room_group.grid_rowconfigure(0, weight=1)
+        room_group.grid_columnconfigure(0, weight=1)
+
+        self.model_room_tree.tag_configure(
+            "section", background="#e6e6e6", font=("Segoe UI", 8, "bold")
+        )
+        self.model_room_tree.tag_configure("derived", foreground="#444444")
+
+        self._model_cfg_snapshot = None
+
+    def _model_global_rows(self):
+        """
+        Filas de la tabla global: (etiqueta, clave, unidad, formato).
+
+        formato: "num1", "num2", "num3", "int", "bool", "text".
+        """
+
+        return [
+            ("Consigna de temperatura", "target_temperature", "°C", "num1"),
+            ("Consigna de humedad relativa", "target_rh", "%", "num1"),
+            ("Techo de HR a la temperatura real", "max_rh_actual", "%", "num1"),
+            ("Temperatura inicial del aire", "initial_temperature", "°C", "num1"),
+            ("Humedad relativa inicial", "initial_rh", "%", "num1"),
+            ("Presión atmosférica", "pressure_pa", "Pa", "num0"),
+            ("Temperatura del terreno", "ground_temperature", "°C", "num1"),
+            ("Absortancia exterior", "exterior_absorptance", "-", "num2"),
+            ("Usar aire anexo", "adjacent_air_enabled", "-", "bool"),
+            ("Temperatura del aire anexo", "adjacent_air_temperature", "°C", "num1"),
+            ("Renovaciones por hora (global)", "air_changes_h", "ren/h", "num2"),
+            ("Máximo de renovaciones (control)", "ventilation_max_ach", "ren/h", "num2"),
+            ("Referencia horaria solar", "solar_hour_reference", "-", "text"),
+            ("Factor solar por defecto", "solar_factor", "-", "num2"),
+            ("Sombreado por defecto", "solar_shading_factor", "-", "num2"),
+            ("Fracción acristalada", "solar_glazing_area_factor", "-", "num2"),
+            ("Amortiguamiento higroscópico global", "hygroscopic_buffer_factor", "-", "num2"),
+            ("Acoplamiento aire-masa global", "internal_coupling_w_m2k", "W/m²K", "num1"),
+            ("Fracción solar a masa global", "solar_mass_fraction", "-", "num2"),
+            ("Calor latente dirigido a la masa", "surface_latent_mass_fraction", "-", "num2"),
+            ("Calefacción de referencia", "heater_kw", "kW", "num2"),
+            ("Tipo de calefacción de referencia", "heating_type", "-", "text"),
+            ("COP de la bomba de calor", "heat_pump_cop", "-", "num2"),
+            ("Vapor de la combustión", "combustion_moisture_g_kwh", "g/kWh", "num1"),
+            ("Deshumidificador de referencia", "dehumidifier_l_day", "l/día", "num1"),
+            ("Potencia del deshumidificador", "dehumidifier_power_kw", "kW", "num2"),
+            ("Factor de calor del deshumidificador", "dehumidifier_heat_factor", "-", "num2"),
+        ]
+
+    def _model_room_rows(self):
+        """
+        Filas de la tabla por estancia.
+
+        Cada entrada es (sección, etiqueta, unidad, función, formato, derivado).
+        La función recibe (estancia, configuración) y devuelve el valor ya
+        resuelto. Los valores derivados se marcan para distinguirlos de los
+        datos de entrada.
+        """
+
+        def own_or_global(room, config, key, default):
+            value = room.get_param(config, key, default)
+            origin = "propio" if room.get(key) not in (None, "") else "global"
+            return "%s (%s)" % (self._format(value, 2), origin)
+
+        return [
+            ("Geometría", "Superficie en planta", "m²",
+             lambda r, c: float(r.get("floor_area", 0.0)), "num2", False),
+            ("Geometría", "Altura libre", "m",
+             lambda r, c: float(r.get("height", 0.0)), "num2", False),
+            ("Geometría", "Volumen", "m³",
+             lambda r, c: r.volume(), "num2", True),
+
+            ("Envolvente", "Área de muros exteriores", "m²",
+             lambda r, c: r.envelope_breakdown()["wall_area_m2"], "num2", False),
+            ("Envolvente", "U media de muros", "W/m²K",
+             lambda r, c: r.envelope_breakdown()["wall_u_w_m2k"], "num3", True),
+            ("Envolvente", "UA de muros", "W/K",
+             lambda r, c: r.envelope_breakdown()["wall_ua_w_k"], "num2", True),
+            ("Envolvente", "Área de ventanas", "m²",
+             lambda r, c: r.envelope_breakdown()["window_area_m2"], "num2", False),
+            ("Envolvente", "U de ventanas", "W/m²K",
+             lambda r, c: r.envelope_breakdown()["window_u_w_m2k"], "num3", False),
+            ("Envolvente", "UA de ventanas", "W/K",
+             lambda r, c: r.envelope_breakdown()["window_ua_w_k"], "num2", True),
+            ("Envolvente", "Área de solera", "m²",
+             lambda r, c: r.envelope_breakdown()["floor_ground_area_m2"], "num2", True),
+            ("Envolvente", "U de solera", "W/m²K",
+             lambda r, c: r.envelope_breakdown()["floor_ground_u_w_m2k"], "num3", False),
+            ("Envolvente", "UA de solera", "W/K",
+             lambda r, c: r.envelope_breakdown()["floor_ground_ua_w_k"], "num2", True),
+            ("Envolvente", "Área de forjado expuesto", "m²",
+             lambda r, c: r.envelope_breakdown()["floor_exposed_area_m2"], "num2", True),
+            ("Envolvente", "U de forjado expuesto", "W/m²K",
+             lambda r, c: r.envelope_breakdown()["floor_exposed_u_w_m2k"], "num3", False),
+            ("Envolvente", "UA de forjado expuesto", "W/K",
+             lambda r, c: r.envelope_breakdown()["floor_exposed_ua_w_k"], "num2", True),
+            ("Envolvente", "Área de techo", "m²",
+             lambda r, c: r.envelope_breakdown()["roof_area_m2"], "num2", True),
+            ("Envolvente", "U de techo", "W/m²K",
+             lambda r, c: r.envelope_breakdown()["roof_u_w_m2k"], "num3", False),
+            ("Envolvente", "UA de techo", "W/K",
+             lambda r, c: r.envelope_breakdown()["roof_ua_w_k"], "num2", True),
+            ("Envolvente", "UA total de la envolvente", "W/K",
+             lambda r, c: r.envelope_breakdown()["total_ua_w_k"], "num2", True),
+
+            ("Suelo", "Suelo en contacto con el terreno", "-",
+             lambda r, c: bool(r.get("floor_against_ground", True)), "bool", False),
+            ("Suelo", "Origen de la U de solera", "-",
+             lambda r, c: "propia" if r.get("floor_ground_u") not in (None, "")
+             else "hereda la U del suelo expuesto", "text", False),
+            ("Suelo", "Ventanas abiertas", "-",
+             lambda r, c: bool(r.get("windows_open", False)), "bool", False),
+
+            ("Aire", "Renovaciones de referencia", "ren/h",
+             lambda r, c: float(r.get_param(c, "air_changes_h", 0.0)), "num2", False),
+            ("Aire", "Modo de ventilación", "-",
+             lambda r, c: str(r.get("window_ventilation_mode", "single_sided")), "text", False),
+            ("Aire", "Apertura de la ventana", "-",
+             lambda r, c: float(r.get("window_open_ratio", 0.0)), "num2", False),
+            ("Aire", "Coeficiente de descarga", "-",
+             lambda r, c: float(r.get("window_discharge_coefficient", 0.0)), "num2", False),
+            ("Aire", "Altura de hoja abierta", "m",
+             lambda r, c: float(r.get("window_open_height", 0.0)), "num2", False),
+            ("Aire", "Caudal fijo de ventana", "m³/h",
+             lambda r, c: r.get("window_airflow_m3_h"), "text", False),
+
+            ("Masa e higro", "Inercia térmica", "J/m²K",
+             lambda r, c: float(r.get_param(c, "thermal_mass_j_m2k", 0.0)), "num0", False),
+            ("Masa e higro", "Capacidad total", "MJ/K",
+             lambda r, c: r.total_capacity() / 1e6, "num3", True),
+            ("Masa e higro", "Amortiguamiento higroscópico", "-",
+             lambda r, c: own_or_global(r, c, "hygroscopic_buffer_factor", 2.5), "text", True),
+            ("Masa e higro", "Acoplamiento aire-masa", "W/m²K",
+             lambda r, c: own_or_global(r, c, "internal_coupling_w_m2k", 8.0), "text", True),
+            ("Masa e higro", "Fracción solar a masa", "-",
+             lambda r, c: own_or_global(r, c, "solar_mass_fraction", 0.6), "text", True),
+
+            ("Ocupación y equipos", "Personas", "-",
+             lambda r, c: float(r.get_param(c, "people", 0.0)), "num0", False),
+            ("Ocupación y equipos", "Ganancia interna", "W",
+             lambda r, c: float(r.get_param(c, "internal_gain_w", 0.0)), "num0", False),
+            ("Ocupación y equipos", "Calefacción activa", "-",
+             lambda r, c: bool(r.get("heater_enabled", False)), "bool", False),
+            ("Ocupación y equipos", "Potencia de calefacción", "kW",
+             lambda r, c: float(r.get_param(c, "heater_kw", 0.0)), "num2", False),
+            ("Ocupación y equipos", "Tipo de calefacción", "-",
+             lambda r, c: str(r.get_param(c, "heating_type", "butane")), "text", False),
+            ("Ocupación y equipos", "Deshumidificador activo", "-",
+             lambda r, c: bool(r.get("dehumidifier_enabled", False)), "bool", False),
+            ("Ocupación y equipos", "Capacidad del deshumidificador", "l/día",
+             lambda r, c: float(r.get_param(c, "dehumidifier_l_day", 0.0)), "num1", False),
+            ("Ocupación y equipos", "Potencia del deshumidificador", "kW",
+             lambda r, c: float(r.get_param(c, "dehumidifier_power_kw", 0.0)), "num2", False),
+        ]
+
+    def _format_model_value(self, value, fmt):
+        if fmt == "bool":
+            return "Sí" if bool(value) else "No"
+        if fmt == "text":
+            return "" if value in (None, "") else str(value)
+        if value in (None, ""):
+            return ""
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return str(value)
+        if fmt == "num0":
+            return "%.0f" % number
+        if fmt == "num1":
+            return "%.1f" % number
+        if fmt == "num3":
+            return "%.3f" % number
+        return "%.2f" % number
+
+    def _refresh_model_data(self):
+        """
+        Reconstruye las dos tablas con la configuración actual.
+
+        No lanza la simulación: solo resuelve los valores de entrada y los
+        derivados geométricos. Es rápido y se puede llamar en cada cambio.
+        """
+
+        if not hasattr(self, "model_global_tree"):
+            return
+
+        cfg = self.cfg
+        # Room envuelve el diccionario sin copiarlo: los métodos de cálculo
+        # (volume, envelope_breakdown, total_capacity) viven en la clase del
+        # motor y así la tabla usa exactamente las mismas cuentas.
+        rooms = [Room(room) for room in cfg.get("rooms", [])]
+
+        # ------------------------- Globales ------------------------------
+        for item in self.model_global_tree.get_children():
+            self.model_global_tree.delete(item)
+
+        for label, key, unit, fmt in self._model_global_rows():
+            value = cfg.get(key)
+            self.model_global_tree.insert(
+                "", "end",
+                values=(label, self._format_model_value(value, fmt), unit)
+            )
+
+        # ------------------------- Por estancia -------------------------
+        tree = self.model_room_tree
+        for item in tree.get_children():
+            tree.delete(item)
+
+        names = [str(room.get("name", "?")) for room in rooms]
+        columns = ["param", "unidad"] + ["room_%d" % i for i in range(len(rooms))]
+        tree.configure(columns=columns)
+
+        tree.heading("param", text="Parámetro")
+        tree.column("param", width=260, anchor="w", stretch=False)
+        tree.heading("unidad", text="Unidad")
+        tree.column("unidad", width=70, anchor="w", stretch=False)
+
+        for index, name in enumerate(names):
+            column = "room_%d" % index
+            tree.heading(column, text=name)
+            tree.column(column, width=120, anchor="e", stretch=True)
+
+        current_section = None
+
+        for section, label, unit, getter, fmt, derived in self._model_room_rows():
+
+            if section != current_section:
+                current_section = section
+                tree.insert(
+                    "", "end",
+                    values=[section] + [""] * (len(columns) - 1),
+                    tags=("section",)
+                )
+
+            values = [label, unit]
+
+            for room in rooms:
+                try:
+                    raw = getter(room, cfg)
+                except Exception as error:  # una fila rota no debe tumbar la tabla
+                    values.append("error: %s" % error)
+                    continue
+                values.append(self._format_model_value(raw, fmt))
+
+            tree.insert(
+                "", "end",
+                values=values,
+                tags=("derived",) if derived else ()
+            )
+
+    def _model_table_payload(self):
+        """
+        Devuelve la tabla como lista de filas, para exportarla.
+
+        Primero los parámetros globales (una fila por parámetro) y después la
+        tabla por estancia con una columna por estancia. Es el mismo contenido
+        que se ve en pantalla, sin formato de presentación.
+        """
+
+        cfg = self.cfg
+        rooms = [Room(room) for room in cfg.get("rooms", [])]
+        names = [str(room.get("name", "?")) for room in rooms]
+
+        header = ["bloque", "parametro", "unidad"] + names
+        rows = [header]
+
+        for label, key, unit, fmt in self._model_global_rows():
+            rows.append([
+                "global", label, unit,
+                self._format_model_value(cfg.get(key), fmt)
+            ] + [""] * max(0, len(names) - 1))
+
+        for section, label, unit, getter, fmt, _derived in self._model_room_rows():
+            row = [section, label, unit]
+            for room in rooms:
+                try:
+                    row.append(self._format_model_value(getter(room, cfg), fmt))
+                except Exception as error:
+                    row.append("error: %s" % error)
+            rows.append(row)
+
+        return rows
+
+    def _export_model_table(self):
+        """Guarda la tabla de datos del modelo en un CSV."""
+
+        path = filedialog.asksaveasfilename(
+            title="Exportar datos del modelo",
+            defaultextension=".csv",
+            filetypes=[("CSV", "*.csv")],
+            initialfile="datos_modelo.csv"
+        )
+
+        if not path:
+            return
+
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.writer(handle, delimiter=";")
+                writer.writerows(self._model_table_payload())
+        except OSError as error:
+            messagebox.showerror("Exportar", "No se pudo escribir el fichero: %s" % error)
+            return
+
+        messagebox.showinfo("Exportar", "Tabla guardada en:\n%s" % path)
+
+    def _export_effective_config(self):
+        """
+        Guarda un JSON con la configuración y los valores derivados.
+
+        La configuración es la que se está usando en memoria; los derivados
+        permiten comparar dos versiones sin necesidad de simular.
+        """
+
+        path = filedialog.asksaveasfilename(
+            title="Exportar configuración efectiva",
+            defaultextension=".json",
+            filetypes=[("JSON", "*.json")],
+            initialfile="configuracion_efectiva.json"
+        )
+
+        if not path:
+            return
+
+        cfg = copy.deepcopy(self.cfg)
+
+        derived = {}
+        for room in [Room(item) for item in cfg.get("rooms", [])]:
+            name = str(room.get("name", "?"))
+            try:
+                breakdown = dict(room.envelope_breakdown())
+            except Exception as error:
+                derived[name] = {"error": str(error)}
+                continue
+            breakdown["volume_m3"] = room.volume()
+            breakdown["capacity_mj_k"] = room.total_capacity() / 1e6
+            derived[name] = breakdown
+
+        payload = {
+            "configuracion": cfg,
+            "derivados": derived
+        }
+
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+        except OSError as error:
+            messagebox.showerror("Exportar", "No se pudo escribir el fichero: %s" % error)
+            return
+
+        messagebox.showinfo("Exportar", "Configuración guardada en:\n%s" % path)
 
     def _download_weather(self):
         """

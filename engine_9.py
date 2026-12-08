@@ -557,9 +557,23 @@ U_VALUE_PRESETS = {
     }
 }
 
-# La solera en contacto con el terreno puede tener una U distinta del suelo
-# expuesto, pero los valores de referencia son los mismos.
-U_VALUE_PRESETS["floor_ground_u"] = dict(U_VALUE_PRESETS["floor_u"])
+# La solera en contacto con el terreno NO es un forjado suspendido: el
+# terreno no está a la temperatura del aire y su resistencia depende del
+# perímetro y de la forma en planta (ISO 13370). Por eso tiene su propia
+# lista y no una copia de la del suelo expuesto.
+#
+# Los valores son orientativos para una vivienda de tamaño medio, con un
+# factor de forma habitual B' = A / (0,5 P) entre 4 y 6 m. Cuanto mayor es
+# la solera, más pesa el terreno y menor es la U equivalente; cuanto más
+# alargada, más pesa el borde y mayor es la U. El usuario puede escribir
+# cualquier otro valor.
+U_VALUE_PRESETS["floor_ground_u"] = {
+    "Solera sin aislamiento": 0.90,
+    "Solera con aislamiento 4 cm": 0.50,
+    "Solera con aislamiento 8 cm": 0.35,
+    "Solera con aislamiento 12 cm": 0.28,
+    "Solera ventilada": 0.60
+}
 
 ROOM_FINISH_PRESETS = {
     "Superficies impermeables / alicatado (Baño, Cocina)": {
@@ -1114,26 +1128,83 @@ class Room:
             result.append((area, u_value, t_sol_air))
         return result
 
+    def envelope_breakdown(self):
+        """
+        Desglose de la envolvente por cerramiento, para auditar el modelo.
+
+        Devuelve un diccionario con el área, la transmitancia y la
+        conductancia de cada componente, más el total. Es la misma cuenta que
+        usa el balance térmico, de modo que la tabla de la interfaz y los
+        resultados no pueden discrepar: envelope_ua() suma este desglose.
+
+        Componentes:
+
+          - Muros: suma de los paños de wall_panels(), con su U ponderada.
+          - Ventanas: superficie total de huecos por su U.
+          - Solera: superficie en contacto con el terreno por la U de solera.
+            Si la U de solera está vacía se hereda la U del suelo expuesto,
+            que es el comportamiento histórico.
+          - Forjado expuesto: superficie que da al aire anexo por su U.
+          - Techo: superficie de techo (o, si no hay, la superficie en planta)
+            por su U. Incluye tanto la cubierta como el forjado superior.
+        """
+
+        panels = self.wall_panels()
+        wall_area = sum(area for area, _u, _o in panels)
+        wall_ua = sum(area * u for area, u, _o in panels)
+        wall_u = (wall_ua / wall_area) if wall_area > 0.0 else 0.0
+
+        window_area = self.window_area_total()
+        window_u = max(0.0, float(self.get("window_u", 0.0)))
+
+        floor_u_exposed = max(0.0, float(self.get("floor_u", 0.0)))
+        raw_ground_u = self.get("floor_ground_u")
+        floor_ground_u = (
+            floor_u_exposed
+            if raw_ground_u in (None, "")
+            else max(0.0, float(raw_ground_u))
+        )
+        ground_area = self.floor_ground_area()
+        exposed_area = self.floor_exposed_area_effective()
+
+        roof_area = self.roof_area_effective()
+        roof_u = max(0.0, float(self.get("roof_u", 0.0)))
+
+        return {
+            "wall_area_m2": wall_area,
+            "wall_u_w_m2k": wall_u,
+            "wall_ua_w_k": wall_ua,
+            "window_area_m2": window_area,
+            "window_u_w_m2k": window_u,
+            "window_ua_w_k": window_area * window_u,
+            "floor_ground_area_m2": ground_area,
+            "floor_ground_u_w_m2k": floor_ground_u,
+            "floor_ground_ua_w_k": ground_area * floor_ground_u,
+            "floor_exposed_area_m2": exposed_area,
+            "floor_exposed_u_w_m2k": floor_u_exposed,
+            "floor_exposed_ua_w_k": exposed_area * floor_u_exposed,
+            "roof_area_m2": roof_area,
+            "roof_u_w_m2k": roof_u,
+            "roof_ua_w_k": roof_area * roof_u,
+            "total_ua_w_k": (
+                window_area * window_u
+                + wall_ua
+                + roof_area * roof_u
+                + ground_area * floor_ground_u
+                + exposed_area * floor_u_exposed
+            )
+        }
+
     def envelope_ua(self):
         """
         Calcula la conductancia térmica de la envolvente,
         sin incluir la ventilación, en W/K.
-        """
-        ua_wall = sum(area * u_value for area, u_value, _ in self.wall_panels())
-        floor_u_exposed = max(0.0, float(self.get("floor_u", 0.0)))
-        ground_u_raw = self.get("floor_ground_u")
-        floor_u_ground = floor_u_exposed if ground_u_raw in (None, "") else max(0.0, float(ground_u_raw))
-        ua_floor_ground = self.floor_ground_area() * floor_u_ground
-        ua_floor_exposed = self.floor_exposed_area_effective() * floor_u_exposed
-        ua_roof = self.roof_area_effective() * max(0.0, float(self.get("roof_u", 0.0)))
 
-        return (
-            self.window_area_total() * max(0.0, float(self.get("window_u", 0.0)))
-            + ua_wall
-            + ua_roof
-            + ua_floor_ground
-            + ua_floor_exposed
-        )
+        Se apoya en envelope_breakdown() para que exista una sola definición
+        de la UA: la que se muestra en la pestaña de datos del modelo y la que
+        entra en el balance son literalmente la misma suma.
+        """
+        return self.envelope_breakdown()["total_ua_w_k"]
 
     def total_capacity(self, thermal_mass_override=None):
         """Capacidad térmica efectiva de la estancia, J/K."""

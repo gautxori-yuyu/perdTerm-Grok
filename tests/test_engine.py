@@ -564,3 +564,30 @@ def test_adjacent_air_keeps_room_warmer_in_simulation():
         return result["rooms"]["TEST"][-1]["tin"]
 
     assert run(True) > run(False) + 1.0
+
+
+# ---------------------------------------------------------------------------
+# Desglose de la envolvente para la tabla de datos del modelo
+# ---------------------------------------------------------------------------
+
+
+def test_envelope_breakdown_suma_las_mismas_piezas_que_la_ua():
+    config = engine.load_config()
+    room = engine.Room(config["rooms"][0])
+    parts = room.envelope_breakdown()
+
+    total = (
+        parts["window_ua_w_k"]
+        + parts["wall_ua_w_k"]
+        + parts["roof_ua_w_k"]
+        + parts["floor_ground_ua_w_k"]
+        + parts["floor_exposed_ua_w_k"]
+    )
+
+    assert total == pytest.approx(parts["total_ua_w_k"], rel=1e-9)
+    assert parts["total_ua_w_k"] == pytest.approx(room.envelope_ua(), rel=1e-9)
+    assert parts["wall_ua_w_k"] == pytest.approx(
+        parts["wall_area_m2"] * parts["wall_u_w_m2k"], rel=1e-9
+    )
+
+
